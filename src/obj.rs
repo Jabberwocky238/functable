@@ -52,6 +52,14 @@ impl<'a, V: FnSet> Obj<'a, V> {
         (self.vtable, self.this)
     }
 
+    /// Identifies the vtable, hence the type: sort or group objects by it so runs of one type
+    /// call the same target (the indirect branch then predicts), or split them into per-type
+    /// batches.
+    #[inline]
+    pub fn type_key(self) -> *const V {
+        core::ptr::from_ref(self.vtable)
+    }
+
     /// Same object and same vtable.
     pub fn ptr_eq(self, other: Self) -> bool {
         self.this.addr() == other.this.addr() && core::ptr::eq(self.vtable, other.vtable)

@@ -11,9 +11,9 @@ Hand-written function-pointer tables for Rust: vtables, jump tables, keyed regis
 | `#[derive(Clone, Copy, FnSet)]` | writes `FnSet` and the blanket `FnSetOf<T>` for you, no `unsafe` |
 | `FnSetOf<T>` | fills it for `T`; `const VTABLE: &'static Self` is a compile-time constant, one copy per `T` |
 | `This` / `ThisMut` | the erased receiver a vtable function gets; `unsafe cast::<T>()` turns it back |
-| `Obj` / `ObjMut` | fat pointer `(data, &vtable)`: a hand-made `&dyn` |
+| `Obj` / `ObjMut` | fat pointer `(data, &vtable)`: a hand-made `&dyn`; `type_key` to sort / group by type |
 | `Virtual` / `Thin` / `ThinMut` | C++ `vptr` layout: the vtable pointer sits in front of the value, handles are one word |
-| `TypeList` / `TypeRow` / `types!` | compile-time list of types; position = id, `ROW` = the vtables as a const array |
+| `TypeList` / `TypeRow` / `types!` | compile-time list of types; position = id, `ROW` = the vtables as a const array, `dispatch` = inlined `match` |
 | `JumpTable<V, N>` | dense `[V; N]`, buildable in a `const`; with `N = 256`, `byte(u8)` has no bounds check |
 | `FnTable<K, V>` / `Slot` (`alloc`) | run-time registry (plugins, names read from files); slots are stable for hot paths |
 
@@ -152,22 +152,49 @@ impl<T: Shape> FnSetOf<T> for ShapeFns {
 }
 ```
 
-## Dispatch timing
+## Making dispatch fast
 
-`cargo test --release --test dispatch -- --ignored --nocapture` runs one stack-machine
-interpreter (12M instructions) dispatched five ways; one run on Apple silicon:
+Two benches, both with `--ignored --nocapture` in release, best of 7 on Apple silicon.
 
-| dispatch | time |
+**Interpreter** (`tests/dispatch.rs`, 12M instructions;
+`cargo test --release --features nightly --test dispatch -- --ignored --nocapture`):
+
+| way | time |
 |---|---|
-| `match` | 7.6 ms |
-| pre-decoded `fn` pointers | 12.8 ms |
-| `JumpTable` | 13.2 ms |
-| `Thin` | 13.8 ms |
-| `&dyn` | 13.9 ms |
+| `match` (baseline) | 7.7 ms |
+| `JumpTable` lookup from a central loop | 13.3 ms |
+| `&dyn` / `Thin` / pre-decoded `fn` pointers | 12.8 – 14.0 ms |
+| ① `TypeList::dispatch` | 8.3 ms |
+| ② tail calls (`become`, nightly) | 9.9 ms |
+| ③ superinstructions + `match` | 2.3 ms |
+| ③ superinstructions + `JumpTable` | 2.8 ms |
+| ② + ③ | 2.1 ms |
 
-`match` wins when the handlers are small enough to inline; the table-based ways cost an
-indirect call, like `&dyn`. What the tables buy is control: the vtable holds exactly the
-functions you choose, ids are dense, tables are built at compile time, and handles can be one word.
+1. **`TypeList::dispatch(i, |v| ..)`** unrolls the type list into a `match` whose arms see a
+   *constant* vtable, so the calls become direct and the handlers inline: `match` speed while
+   keeping "opcode = position in the list". Best for a small closed set.
+2. **Tail calls**: no central loop; each handler finishes by looking up the next one and
+   `become`s it (guaranteed tail call, nightly `explicit_tail_calls`). Every handler gets its
+   own indirect jump, which predicts better. The table is still a `JumpTable` built from a type
+   list; see `tests/dispatch/tail.rs`.
+3. **Superinstructions**: a peephole pass fuses frequent sequences (`Push k; Dup; Mul; Add` →
+   one op) so there are fewer dispatches. The gain scales with how much the program fuses: here
+   62 → 22 instructions per 10 iterations, a deliberately favourable case.
+
+**Heterogeneous objects** (`tests/objects.rs`, 4M shapes of 4 types, shuffled, summed by area;
+`cargo test --release --test objects -- --ignored --nocapture`):
+
+| way | time |
+|---|---|
+| `enum` + `match` | 14.4 ms |
+| `&dyn`, shuffled | 19.0 ms |
+| `Obj`, shuffled | 21.7 ms |
+| ④ `Obj` sorted by `Obj::type_key` | 6.9 ms |
+| ④ one `Vec<T>` per type, a loop each | 2.2 ms |
+
+4. **Group by type**: sorting by `type_key` turns a random indirect branch into long runs of one
+   target, which predicts (3.2×); storing each type in its own `Vec<T>` removes the indirect call
+   altogether and lets each loop inline and vectorise (10×).
 
 ## Checks
 

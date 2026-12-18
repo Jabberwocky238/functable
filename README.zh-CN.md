@@ -10,9 +10,9 @@
 | `#[derive(Clone, Copy, FnSet)]` | 生成 `FnSet` 和泛型 `FnSetOf<T>` 实现，不用写 `unsafe` |
 | `FnSetOf<T>` | 给类型 `T` 填表；`const VTABLE: &'static Self` 是编译期常量，同一个 `T` 全程序只有一份 |
 | `This` / `ThisMut` | 虚函数收到的擦除后的接收者，`unsafe cast::<T>()` 还原 |
-| `Obj` / `ObjMut` | 胖指针 `(数据, &虚表)`：手写的 `&dyn` |
+| `Obj` / `ObjMut` | 胖指针 `(数据, &虚表)`：手写的 `&dyn`；`type_key` 用于按类型排序 / 分组 |
 | `Virtual` / `Thin` / `ThinMut` | C++ vptr 布局：虚表指针存在对象前面，句柄只有一个字长 |
-| `TypeList` / `TypeRow` / `types!` | 编译期类型列表；位置即编号，`ROW` 是编译期算好的虚表数组 |
+| `TypeList` / `TypeRow` / `types!` | 编译期类型列表；位置即编号，`ROW` 是编译期算好的虚表数组，`dispatch` 展开成内联的 `match` |
 | `JumpTable<V, N>` | 稠密 `[V; N]`，可在 `const` 里构造；`N = 256` 时 `byte(u8)` 无边界检查 |
 | `FnTable<K, V>` / `Slot`（`alloc`） | 运行期注册表（插件、文件里读到的名字），槽位稳定，热路径按槽位直取 |
 
@@ -149,21 +149,45 @@ impl<T: Shape> FnSetOf<T> for ShapeFns {
 }
 ```
 
-## 分派耗时
+## 让分派更快
 
-`cargo test --release --test dispatch -- --ignored --nocapture`：同一个栈机解释器（1200 万条指令）用五种方式分派，
-Apple 芯片上一次的结果：
+两组测量，都是 release 下加 `--ignored --nocapture`，Apple 芯片上 7 次取最快。
 
-| 分派方式 | 耗时 |
+**解释器**（`tests/dispatch.rs`，1200 万条指令；
+`cargo test --release --features nightly --test dispatch -- --ignored --nocapture`）：
+
+| 方式 | 耗时 |
 |---|---|
-| `match` | 7.6 ms |
-| 预解码成 `fn` 指针 | 12.8 ms |
-| `JumpTable` | 13.2 ms |
-| `Thin` | 13.8 ms |
-| `&dyn` | 13.9 ms |
+| `match`（基准） | 7.7 ms |
+| 中心循环里查 `JumpTable` | 13.3 ms |
+| `&dyn` / `Thin` / 预解码成 `fn` 指针 | 12.8 – 14.0 ms |
+| ① `TypeList::dispatch` | 8.3 ms |
+| ② 尾调用（`become`，nightly） | 9.9 ms |
+| ③ 超级指令 + `match` | 2.3 ms |
+| ③ 超级指令 + `JumpTable` | 2.8 ms |
+| ② + ③ | 2.1 ms |
 
-处理函数小到能内联时 `match` 最快；查表的几种方式都要一次间接调用，和 `&dyn` 相当。
-表的好处在可控：虚表里放哪些函数自己定、编号稠密、编译期建表、句柄可以只占一个字长。
+1. **`TypeList::dispatch(i, |v| ..)`** 把类型列表展开成 `match`，每个分支拿到的是**常量**虚表，
+   调用变成直接调用、处理函数被内联：速度接近 `match`，同时保留"操作码 = 列表里的位置"。适合小而封闭的集合。
+2. **尾调用**：去掉中心循环，每个处理函数执行完自己查下一条并 `become` 过去（保证尾调用，nightly 的
+   `explicit_tail_calls`）。每个处理函数有自己的间接跳转，分支预测更准。表仍是由类型列表生成的
+   `JumpTable`，见 `tests/dispatch/tail.rs`。
+3. **超级指令**：先用窥孔把常见序列合并（`Push k; Dup; Mul; Add` → 一条），分派次数变少。收益取决于程序能合并多少：
+   这里每 10 轮从 62 条变成 22 条，是有意挑的有利情形。
+
+**异构对象**（`tests/objects.rs`，4 种形状共 400 万个，打乱后求面积和；
+`cargo test --release --test objects -- --ignored --nocapture`）：
+
+| 方式 | 耗时 |
+|---|---|
+| `enum` + `match` | 14.4 ms |
+| `&dyn`，乱序 | 19.0 ms |
+| `Obj`，乱序 | 21.7 ms |
+| ④ `Obj` 按 `Obj::type_key` 排序 | 6.9 ms |
+| ④ 每种类型一个 `Vec<T>`，各跑一个循环 | 2.2 ms |
+
+4. **按类型分组**：按 `type_key` 排序后，随机的间接跳转变成同一目标的长串，分支能预测（快 3.2×）；
+   每种类型存进自己的 `Vec<T>` 则彻底没有间接调用，循环可以内联、向量化（快 10×）。
 
 ## 校验
 

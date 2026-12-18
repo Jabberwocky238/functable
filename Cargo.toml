@@ -15,6 +15,8 @@ functable-macros = { path = "macros", version = "=0.1.0" }
 default = ["alloc"]
 # `FnTable` (keyed registry: BTreeMap + Vec).
 alloc = []
+# Nightly-only tests: guaranteed tail calls (`become`) in tests/dispatch.rs.
+nightly = []
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }
