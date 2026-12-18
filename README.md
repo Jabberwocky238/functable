@@ -8,6 +8,7 @@ Hand-written function-pointer tables for Rust: vtables, jump tables, keyed regis
 | piece | what it is |
 |---|---|
 | `FnSet` | the vtable: a `Copy` struct whose fields are `fn` pointers |
+| `#[derive(FnSet)]` | writes `FnSet` and the blanket `FnSetOf<T>` for you, no `unsafe` |
 | `FnSetOf<T>` | fills it for `T`; `const VTABLE: &'static Self` is a compile-time constant, one copy per `T` |
 | `This` / `ThisMut` | the erased receiver a vtable function gets; `unsafe cast::<T>()` turns it back |
 | `Obj` / `ObjMut` | fat pointer `(data, &vtable)`: a hand-made `&dyn` |
@@ -19,7 +20,7 @@ Hand-written function-pointer tables for Rust: vtables, jump tables, keyed regis
 ## Vtable and fat pointer
 
 ```rust
-use functable::{FnSet, FnSetOf, Obj, This};
+use functable::{FnSet, Obj, This};
 
 trait Shape { fn area(&self) -> f64; }
 struct Square(f64);
@@ -27,16 +28,10 @@ struct Circle(f64);
 impl Shape for Square { fn area(&self) -> f64 { self.0 * self.0 } }
 impl Shape for Circle { fn area(&self) -> f64 { 3.0 * self.0 * self.0 } }
 
-/// The vtable: one field per function.
-#[derive(Clone, Copy)]
+/// The vtable: one field per function; the derive fills it for every `Shape`.
+#[derive(Clone, Copy, FnSet)]
+#[fnset(T: Shape)]
 struct ShapeFns { area: fn(This<'_>) -> f64 }
-impl FnSet for ShapeFns {}
-
-/// Filled for every `Shape` at once.
-impl<T: Shape> FnSetOf<T> for ShapeFns {
-    // SAFETY: this vtable is only ever paired with a `T`.
-    const VTABLE: &'static Self = &ShapeFns { area: |this| unsafe { this.cast::<T>() }.area() };
-}
 
 let (sq, ci) = (Square(2.0), Circle(1.0));
 let shapes: [Obj<'_, ShapeFns>; 2] = [Obj::new(&sq), Obj::new(&ci)];
@@ -47,7 +42,7 @@ assert_eq!(total, 7.0);
 ## One-word handles (`vptr` in front of the value)
 
 ```rust
-use functable::{FnSet, FnSetOf, Thin, This, Virtual};
+use functable::{FnSet, Thin, This, Virtual};
 
 trait Named { fn name(&self) -> &'static str; }
 struct Dog;
@@ -55,13 +50,9 @@ struct Cat(u8);
 impl Named for Dog { fn name(&self) -> &'static str { "dog" } }
 impl Named for Cat { fn name(&self) -> &'static str { "cat" } }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, FnSet)]
+#[fnset(T: Named)]
 struct NamedFns { name: fn(This<'_>) -> &'static str }
-impl FnSet for NamedFns {}
-impl<T: Named> FnSetOf<T> for NamedFns {
-    // SAFETY: only paired with a `T`.
-    const VTABLE: &'static Self = &NamedFns { name: |this| unsafe { this.cast::<T>() }.name() };
-}
 
 let dog: Virtual<'_, NamedFns, Dog> = Virtual::new(Dog);
 let cat: Virtual<'_, NamedFns, Cat> = Virtual::new(Cat(3));
@@ -82,12 +73,9 @@ impl Insn for Mul { fn exec(a: i64, b: i64) -> i64 { a * b } }
 impl Insn for Neg { fn exec(a: i64, _: i64) -> i64 { -a } }
 impl Insn for Bad { fn exec(_: i64, _: i64) -> i64 { 0 } }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, FnSet)]
+#[fnset(T: Insn)]
 struct InsnFns { exec: fn(i64, i64) -> i64 }
-impl FnSet for InsnFns {}
-impl<T: Insn> FnSetOf<T> for InsnFns {
-    const VTABLE: &'static Self = &InsnFns { exec: T::exec };
-}
 
 // opcode = position in the list; the whole table is computed at compile time
 const OPS: JumpTable<InsnFns, 256> = JumpTable::from_row(
@@ -107,19 +95,16 @@ A table of bare `fn` pointers works too:
 ## Keyed registry with stable slots
 
 ```rust
-use functable::{FnSet, FnSetOf, FnTable};
+use functable::{FnSet, FnTable};
 
 trait Codec { fn encode(x: u32) -> u32; }
 struct Plain; struct Xor;
 impl Codec for Plain { fn encode(x: u32) -> u32 { x } }
 impl Codec for Xor { fn encode(x: u32) -> u32 { x ^ 0xff } }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, FnSet)]
+#[fnset(T: Codec)]
 struct CodecFns { encode: fn(u32) -> u32 }
-impl FnSet for CodecFns {}
-impl<T: Codec> FnSetOf<T> for CodecFns {
-    const VTABLE: &'static Self = &CodecFns { encode: T::encode };
-}
 
 let mut codecs: FnTable<&str, CodecFns> = FnTable::new();
 codecs.register::<Plain>("plain");
@@ -128,6 +113,40 @@ codecs.register::<Xor>("xor");
 let slot = codecs.slot("xor").unwrap();     // look the name up once…
 assert_eq!((codecs[slot].encode)(1), 0xfe); // …then index by slot on the hot path
 assert!(codecs.get("zip").is_none());
+```
+
+## `#[derive(FnSet)]`
+
+The derive (from the `functable-macros` sub-crate, re-exported as `functable::FnSet`) writes
+`impl FnSet` and, given `#[fnset(T: Bound)]`, the blanket `impl<T: Bound> FnSetOf<T>`:
+
+| field | filled with |
+|---|---|
+| `name: fn(This<'_>, A..) -> R` | `T::name(&T, a..)` |
+| `name: fn(ThisMut<'_>, A..) -> R` | `T::name(&mut T, a..)` |
+| `name: fn(A..) -> R` | `T::name(a..)` |
+| `#[fnset(method = m)]` | as above, calling `T::m` |
+| `#[fnset(with = expr)]` | `expr` (may name `T`) |
+
+The parameter name and bounds are yours: `#[fnset(T: for<'b> Tr<'b>)]`, `#[fnset(T: Tr + 'static)]`.
+Without `#[fnset(..)]` only `FnSet` is derived. What it generates, written by hand:
+
+```rust
+use functable::{FnSet, FnSetOf, This, ThisMut};
+
+trait Shape { const SIDES: u32; fn area(&self) -> f64; fn grow(&mut self, by: f64); }
+
+#[derive(Clone, Copy)]
+struct ShapeFns { area: fn(This<'_>) -> f64, grow: fn(ThisMut<'_>, f64), sides: fn() -> u32 }
+impl FnSet for ShapeFns {}
+impl<T: Shape> FnSetOf<T> for ShapeFns {
+    // SAFETY: this vtable is only ever paired with a `T`.
+    const VTABLE: &'static Self = &ShapeFns {
+        area: |this| T::area(unsafe { this.cast::<T>() }),
+        grow: |this, by| T::grow(unsafe { this.cast::<T>() }, by),
+        sides: || T::SIDES,
+    };
+}
 ```
 
 ## Dispatch timing

@@ -5,7 +5,11 @@ edition = "2024"
 description = "Hand-written vtables, type-list jump tables and keyed function tables (no_std, no dyn, no statics)"
 license = "MIT"
 
+[workspace]
+members = ["macros"]
+
 [dependencies]
+functable-macros = { path = "macros", version = "=0.1.0" }
 
 [features]
 default = ["alloc"]

@@ -3,6 +3,57 @@
 /// A set of function pointers: the hand-written vtable. Implement it on a `Copy` struct whose
 /// fields are `fn` pointers; the struct is the whole interface.
 ///
+/// # `#[derive(FnSet)]`
+///
+/// Derives this trait and, given `#[fnset(T: Bound)]`, the blanket `impl<T: Bound> FnSetOf<T>`
+/// that fills every field, so the caller writes no `unsafe`:
+///
+/// | field | filled with |
+/// |---|---|
+/// | `name: fn(This<'_>, A..) -> R` | `T::name(&T, a..)` |
+/// | `name: fn(ThisMut<'_>, A..) -> R` | `T::name(&mut T, a..)` |
+/// | `name: fn(A..) -> R` | `T::name(a..)` |
+/// | `#[fnset(method = m)]` | as above, calling `T::m` |
+/// | `#[fnset(with = expr)]` | `expr` (may name `T`) |
+///
+/// ```
+/// use functable::{FnSet, FnSetOf, Obj, This, ThisMut};
+///
+/// trait Shape { const SIDES: u32; fn area(&self) -> f64; fn grow(&mut self, by: f64); }
+/// struct Square(f64);
+/// impl Shape for Square {
+///     const SIDES: u32 = 4;
+///     fn area(&self) -> f64 { self.0 * self.0 }
+///     fn grow(&mut self, by: f64) { self.0 += by; }
+/// }
+///
+/// #[derive(Clone, Copy, FnSet)]
+/// #[fnset(T: Shape)]
+/// struct ShapeFns {
+///     area: fn(This<'_>) -> f64,
+///     grow: fn(ThisMut<'_>, f64),
+///     #[fnset(with = || T::SIDES)]
+///     sides: fn() -> u32,
+/// }
+///
+/// let sq = Square(3.0);
+/// let o: Obj<'_, ShapeFns> = Obj::new(&sq);
+/// assert_eq!(((o.vtable().area)(o.this()), (o.vtable().sides)()), (9.0, 4));
+/// ```
+///
+/// The parameter name and its bounds are the caller's: `#[fnset(T: for<'b> Tr<'b>)]`, or
+/// `#[fnset(T: Tr + 'static)]` when a receiver function returns a borrow of the receiver. A
+/// generic vtable struct keeps its own parameters beside `T`. Without `#[fnset(..)]` only
+/// `FnSet` is derived.
+///
+/// A field that is not a `fn` pointer needs `with`:
+///
+/// ```compile_fail
+/// #[derive(Clone, Copy, functable::FnSet)]
+/// #[fnset(T: Default)]
+/// struct Bad { n: u32 }
+/// ```
+///
 /// Fields may be higher-ranked (`for<'a> fn(&mut Cx<'a>) -> Out<'a>`). A generic function
 /// coerces to one only when its lifetime is late-bound (not named in a `where` bound): write
 /// `fn f<T: for<'b> Tr<'b>>(cx: &mut Cx<'_>)`, not `fn f<'a, T: Tr<'a>>(..)`.

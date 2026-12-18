@@ -9,6 +9,7 @@
 //! | piece | what it is |
 //! |---|---|
 //! | [`FnSet`] | the vtable: a `Copy` struct whose fields are `fn` pointers |
+//! | `#[derive(FnSet)]` | writes [`FnSet`] and the blanket [`FnSetOf<T>`], no `unsafe` |
 //! | [`FnSetOf<T>`] | how to fill it for `T`, as a constant: no allocation, no `static` |
 //! | [`This`] / [`ThisMut`] | the erased receiver a vtable function gets |
 //! | [`Obj`] / [`ObjMut`] | fat pointer: `(data, &vtable)`, a hand-made `&dyn` |
@@ -18,19 +19,15 @@
 //! | [`FnTable`] / [`Slot`] (`alloc`) | registry keyed by `K`, with stable slots for hot paths |
 //!
 //! ```
-//! use functable::{FnSet, FnSetOf, Obj, This};
+//! use functable::{FnSet, Obj, This};
 //!
 //! trait Shape { fn area(&self) -> f64; }
 //! struct Square(f64);
 //! impl Shape for Square { fn area(&self) -> f64 { self.0 * self.0 } }
 //!
-//! #[derive(Clone, Copy)]
+//! #[derive(Clone, Copy, FnSet)]
+//! #[fnset(T: Shape)]
 //! struct ShapeFns { area: fn(This<'_>) -> f64 }
-//! impl FnSet for ShapeFns {}
-//! impl<T: Shape> FnSetOf<T> for ShapeFns {
-//!     // SAFETY: this vtable is only ever paired with a `T`.
-//!     const VTABLE: &'static Self = &ShapeFns { area: |this| unsafe { this.cast::<T>() }.area() };
-//! }
 //!
 //! let sq = Square(3.0);
 //! let obj: Obj<'_, ShapeFns> = Obj::new(&sq);
@@ -54,6 +51,7 @@ mod this;
 pub use jump::JumpTable;
 pub use list::{Nil, TypeList, TypeRow};
 pub use obj::{Obj, ObjMut};
+pub use functable_macros::FnSet;
 pub use set::{FnSet, FnSetOf};
 #[cfg(feature = "alloc")]
 pub use table::{FnTable, Slot};

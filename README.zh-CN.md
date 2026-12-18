@@ -7,6 +7,7 @@
 | 组件 | 作用 |
 |---|---|
 | `FnSet` | 虚表：字段全是 `fn` 指针的 `Copy` 结构体 |
+| `#[derive(FnSet)]` | 生成 `FnSet` 和泛型 `FnSetOf<T>` 实现，不用写 `unsafe` |
 | `FnSetOf<T>` | 给类型 `T` 填表；`const VTABLE: &'static Self` 是编译期常量，同一个 `T` 全程序只有一份 |
 | `This` / `ThisMut` | 虚函数收到的擦除后的接收者，`unsafe cast::<T>()` 还原 |
 | `Obj` / `ObjMut` | 胖指针 `(数据, &虚表)`：手写的 `&dyn` |
@@ -18,7 +19,7 @@
 ## 虚表与胖指针
 
 ```rust
-use functable::{FnSet, FnSetOf, Obj, This};
+use functable::{FnSet, Obj, This};
 
 trait Shape { fn area(&self) -> f64; }
 struct Square(f64);
@@ -26,16 +27,10 @@ struct Circle(f64);
 impl Shape for Square { fn area(&self) -> f64 { self.0 * self.0 } }
 impl Shape for Circle { fn area(&self) -> f64 { 3.0 * self.0 * self.0 } }
 
-/// 虚表：每个函数一个字段
-#[derive(Clone, Copy)]
+/// 虚表：每个函数一个字段；派生宏给所有 Shape 填好
+#[derive(Clone, Copy, FnSet)]
+#[fnset(T: Shape)]
 struct ShapeFns { area: fn(This<'_>) -> f64 }
-impl FnSet for ShapeFns {}
-
-/// 一次给所有 Shape 填好
-impl<T: Shape> FnSetOf<T> for ShapeFns {
-    // SAFETY: 这张表只会和 T 配对
-    const VTABLE: &'static Self = &ShapeFns { area: |this| unsafe { this.cast::<T>() }.area() };
-}
 
 let (sq, ci) = (Square(2.0), Circle(1.0));
 let shapes: [Obj<'_, ShapeFns>; 2] = [Obj::new(&sq), Obj::new(&ci)];
@@ -46,7 +41,7 @@ assert_eq!(total, 7.0);
 ## 单字长句柄（vptr 放在值前面）
 
 ```rust
-use functable::{FnSet, FnSetOf, Thin, This, Virtual};
+use functable::{FnSet, Thin, This, Virtual};
 
 trait Named { fn name(&self) -> &'static str; }
 struct Dog;
@@ -54,13 +49,9 @@ struct Cat(u8);
 impl Named for Dog { fn name(&self) -> &'static str { "dog" } }
 impl Named for Cat { fn name(&self) -> &'static str { "cat" } }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, FnSet)]
+#[fnset(T: Named)]
 struct NamedFns { name: fn(This<'_>) -> &'static str }
-impl FnSet for NamedFns {}
-impl<T: Named> FnSetOf<T> for NamedFns {
-    // SAFETY: 只和 T 配对
-    const VTABLE: &'static Self = &NamedFns { name: |this| unsafe { this.cast::<T>() }.name() };
-}
 
 let dog: Virtual<'_, NamedFns, Dog> = Virtual::new(Dog);
 let cat: Virtual<'_, NamedFns, Cat> = Virtual::new(Cat(3));
@@ -81,12 +72,9 @@ impl Insn for Mul { fn exec(a: i64, b: i64) -> i64 { a * b } }
 impl Insn for Neg { fn exec(a: i64, _: i64) -> i64 { -a } }
 impl Insn for Bad { fn exec(_: i64, _: i64) -> i64 { 0 } }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, FnSet)]
+#[fnset(T: Insn)]
 struct InsnFns { exec: fn(i64, i64) -> i64 }
-impl FnSet for InsnFns {}
-impl<T: Insn> FnSetOf<T> for InsnFns {
-    const VTABLE: &'static Self = &InsnFns { exec: T::exec };
-}
 
 // 操作码 = 在列表里的位置；整张表编译期算好
 const OPS: JumpTable<InsnFns, 256> = JumpTable::from_row(
@@ -106,19 +94,16 @@ assert_eq!((OPS.byte(200).exec)(9, 9), 0); // 未分配的操作码落到兜底�
 ## 按键注册表与稳定槽位
 
 ```rust
-use functable::{FnSet, FnSetOf, FnTable};
+use functable::{FnSet, FnTable};
 
 trait Codec { fn encode(x: u32) -> u32; }
 struct Plain; struct Xor;
 impl Codec for Plain { fn encode(x: u32) -> u32 { x } }
 impl Codec for Xor { fn encode(x: u32) -> u32 { x ^ 0xff } }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, FnSet)]
+#[fnset(T: Codec)]
 struct CodecFns { encode: fn(u32) -> u32 }
-impl FnSet for CodecFns {}
-impl<T: Codec> FnSetOf<T> for CodecFns {
-    const VTABLE: &'static Self = &CodecFns { encode: T::encode };
-}
 
 let mut codecs: FnTable<&str, CodecFns> = FnTable::new();
 codecs.register::<Plain>("plain");
@@ -127,6 +112,40 @@ codecs.register::<Xor>("xor");
 let slot = codecs.slot("xor").unwrap();     // 名字只查一次……
 assert_eq!((codecs[slot].encode)(1), 0xfe); // ……热路径按槽位直取
 assert!(codecs.get("zip").is_none());
+```
+
+## `#[derive(FnSet)]`
+
+派生宏（来自子 crate `functable-macros`，经主包重导出为 `functable::FnSet`）生成 `impl FnSet`；
+写了 `#[fnset(T: 约束)]` 时再生成泛型实现 `impl<T: 约束> FnSetOf<T>`：
+
+| 字段 | 填入 |
+|---|---|
+| `name: fn(This<'_>, A..) -> R` | `T::name(&T, a..)` |
+| `name: fn(ThisMut<'_>, A..) -> R` | `T::name(&mut T, a..)` |
+| `name: fn(A..) -> R` | `T::name(a..)` |
+| `#[fnset(method = m)]` | 同上，改调 `T::m` |
+| `#[fnset(with = expr)]` | `expr` 原样（可以引用 `T`） |
+
+类型参数名和约束由你写：`#[fnset(T: for<'b> Tr<'b>)]`、`#[fnset(T: Tr + 'static)]`。
+不写 `#[fnset(..)]` 时只派生 `FnSet`。它生成的代码，手写出来是这样：
+
+```rust
+use functable::{FnSet, FnSetOf, This, ThisMut};
+
+trait Shape { const SIDES: u32; fn area(&self) -> f64; fn grow(&mut self, by: f64); }
+
+#[derive(Clone, Copy)]
+struct ShapeFns { area: fn(This<'_>) -> f64, grow: fn(ThisMut<'_>, f64), sides: fn() -> u32 }
+impl FnSet for ShapeFns {}
+impl<T: Shape> FnSetOf<T> for ShapeFns {
+    // SAFETY: 这张表只会和 T 配对
+    const VTABLE: &'static Self = &ShapeFns {
+        area: |this| T::area(unsafe { this.cast::<T>() }),
+        grow: |this, by| T::grow(unsafe { this.cast::<T>() }, by),
+        sides: || T::SIDES,
+    };
+}
 ```
 
 ## 分派耗时
