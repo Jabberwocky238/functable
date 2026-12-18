@@ -25,8 +25,8 @@
 //! struct Square(f64);
 //! impl Shape for Square { fn area(&self) -> f64 { self.0 * self.0 } }
 //!
-//! #[derive(Clone, Copy, FnSet)]
-//! #[fnset(T: Shape)]
+//! #[derive(FnSet)]
+//! #[fnset(Shape)]
 //! struct ShapeFns { area: fn(This<'_>) -> f64 }
 //!
 //! let sq = Square(3.0);

@@ -29,8 +29,8 @@ impl Shape for Square { fn area(&self) -> f64 { self.0 * self.0 } }
 impl Shape for Circle { fn area(&self) -> f64 { 3.0 * self.0 * self.0 } }
 
 /// The vtable: one field per function; the derive fills it for every `Shape`.
-#[derive(Clone, Copy, FnSet)]
-#[fnset(T: Shape)]
+#[derive(FnSet)]
+#[fnset(Shape)]
 struct ShapeFns { area: fn(This<'_>) -> f64 }
 
 let (sq, ci) = (Square(2.0), Circle(1.0));
@@ -50,8 +50,8 @@ struct Cat(u8);
 impl Named for Dog { fn name(&self) -> &'static str { "dog" } }
 impl Named for Cat { fn name(&self) -> &'static str { "cat" } }
 
-#[derive(Clone, Copy, FnSet)]
-#[fnset(T: Named)]
+#[derive(FnSet)]
+#[fnset(Named)]
 struct NamedFns { name: fn(This<'_>) -> &'static str }
 
 let dog: Virtual<'_, NamedFns, Dog> = Virtual::new(Dog);
@@ -73,8 +73,8 @@ impl Insn for Mul { fn exec(a: i64, b: i64) -> i64 { a * b } }
 impl Insn for Neg { fn exec(a: i64, _: i64) -> i64 { -a } }
 impl Insn for Bad { fn exec(_: i64, _: i64) -> i64 { 0 } }
 
-#[derive(Clone, Copy, FnSet)]
-#[fnset(T: Insn)]
+#[derive(FnSet)]
+#[fnset(Insn)]
 struct InsnFns { exec: fn(i64, i64) -> i64 }
 
 // opcode = position in the list; the whole table is computed at compile time
@@ -102,8 +102,8 @@ struct Plain; struct Xor;
 impl Codec for Plain { fn encode(x: u32) -> u32 { x } }
 impl Codec for Xor { fn encode(x: u32) -> u32 { x ^ 0xff } }
 
-#[derive(Clone, Copy, FnSet)]
-#[fnset(T: Codec)]
+#[derive(FnSet)]
+#[fnset(Codec)]
 struct CodecFns { encode: fn(u32) -> u32 }
 
 let mut codecs: FnTable<&str, CodecFns> = FnTable::new();
@@ -118,7 +118,8 @@ assert!(codecs.get("zip").is_none());
 ## `#[derive(FnSet)]`
 
 The derive (from the `functable-macros` sub-crate, re-exported as `functable::FnSet`) writes
-`impl FnSet` and, given `#[fnset(T: Bound)]`, the blanket `impl<T: Bound> FnSetOf<T>`:
+`impl FnSet` (plus `Clone` and `Copy`, so it is the only derive needed) and, given `#[fnset(Bound)]`,
+the blanket `impl<T: Bound> FnSetOf<T>`:
 
 | field | filled with |
 |---|---|
@@ -126,9 +127,11 @@ The derive (from the `functable-macros` sub-crate, re-exported as `functable::Fn
 | `name: fn(ThisMut<'_>, A..) -> R` | `T::name(&mut T, a..)` |
 | `name: fn(A..) -> R` | `T::name(a..)` |
 | `#[fnset(method = m)]` | as above, calling `T::m` |
+| `#[fnset(const = C)]` | `|| T::C` |
 | `#[fnset(with = expr)]` | `expr` (may name `T`) |
 
-The parameter name and bounds are yours: `#[fnset(T: for<'b> Tr<'b>)]`, `#[fnset(T: Tr + 'static)]`.
+The parameter is `T` unless named (`#[fnset(I: Insn)]`); bounds are free: `#[fnset(for<'b> Tr<'b>)]`,
+`#[fnset(Tr + 'static)]`.
 Without `#[fnset(..)]` only `FnSet` is derived. What it generates, written by hand:
 
 ```rust

@@ -4,9 +4,10 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
+use syn::punctuated::Punctuated;
 use syn::{
     Attribute, Data, DeriveInput, Error, Expr, Field, Fields, Ident, Result, Token, Type,
-    TypeBareFn, TypeParam,
+    TypeBareFn, TypeParam, TypeParamBound,
 };
 
 pub(crate) fn derive(input: TokenStream) -> TokenStream {
@@ -20,37 +21,68 @@ pub(crate) fn derive(input: TokenStream) -> TokenStream {
 enum Fill {
     /// `#[fnset(with = expr)]`: the expression as written.
     With(Expr),
+    /// `#[fnset(const = NAME)]`: `|| T::NAME`.
+    Const(Ident),
     /// A `fn` field: call `T::method`, first turning a `This` / `ThisMut` argument back into
     /// `&T` / `&mut T`.
     Call { method: Ident, receiver: bool, arity: usize },
 }
 
-/// Field-level `#[fnset(..)]`: `with = expr` or `method = name`.
+/// Field-level `#[fnset(..)]`: `with = expr`, `method = name` or `const = NAME`.
 #[derive(Default)]
 struct FieldArgs {
     with: Option<Expr>,
     method: Option<Ident>,
+    konst: Option<Ident>,
 }
 
 impl Parse for FieldArgs {
     fn parse(input: ParseStream<'_>) -> Result<Self> {
         let mut args = FieldArgs::default();
         while !input.is_empty() {
-            let key: Ident = input.parse()?;
-            input.parse::<Token![=]>()?;
-            match key.to_string().as_str() {
-                "with" => args.with = Some(input.parse()?),
-                "method" => args.method = Some(input.parse()?),
-                _ => return Err(Error::new(key.span(), "expected `with = ..` or `method = ..`")),
+            if input.peek(Token![const]) {
+                input.parse::<Token![const]>()?;
+                input.parse::<Token![=]>()?;
+                args.konst = Some(input.parse()?);
+            } else {
+                let key: Ident = input.parse()?;
+                input.parse::<Token![=]>()?;
+                match key.to_string().as_str() {
+                    "with" => args.with = Some(input.parse()?),
+                    "method" => args.method = Some(input.parse()?),
+                    _ => {
+                        return Err(Error::new(
+                            key.span(),
+                            "expected `with = ..`, `method = ..` or `const = ..`",
+                        ));
+                    }
+                }
             }
             if !input.is_empty() {
                 input.parse::<Token![,]>()?;
             }
         }
-        if args.with.is_some() && args.method.is_some() {
-            return Err(input.error("`with` and `method` exclude each other"));
+        let given = [args.with.is_some(), args.method.is_some(), args.konst.is_some()];
+        if given.iter().filter(|&&g| g).count() > 1 {
+            return Err(input.error("`with`, `method` and `const` exclude each other"));
         }
         Ok(args)
+    }
+}
+
+/// Struct-level `#[fnset(..)]`: `T: Bounds` names the parameter; bare `Bounds` means `T`.
+struct Param(TypeParam);
+
+impl Parse for Param {
+    fn parse(input: ParseStream<'_>) -> Result<Self> {
+        if input.peek(Ident) && input.peek2(Token![:]) && !input.peek2(Token![::]) {
+            return Ok(Param(input.parse()?));
+        }
+        let bounds = Punctuated::<TypeParamBound, Token![+]>::parse_separated_nonempty(input)?;
+        let mut param = TypeParam::from(Ident::new("T", Span::call_site()));
+        param.colon_token = Some(Token![:](Span::call_site()));
+        param.bounds = bounds;
+        Ok(Param(param))
     }
 }
 
@@ -68,7 +100,18 @@ fn expand(input: &DeriveInput) -> Result<TokenStream> {
     };
 
     let (impl_g, ty_g, where_clause) = input.generics.split_for_impl();
+    // A struct of `fn` pointers is always `Copy`: derive both here, so one derive is enough.
     let fn_set = quote! {
+        #[automatically_derived]
+        impl #impl_g ::core::clone::Clone for #name #ty_g #where_clause {
+            #[inline]
+            fn clone(&self) -> Self {
+                *self
+            }
+        }
+        #[automatically_derived]
+        impl #impl_g ::core::marker::Copy for #name #ty_g #where_clause {}
+        #[automatically_derived]
         impl #impl_g ::functable::FnSet for #name #ty_g #where_clause {}
     };
 
@@ -76,7 +119,7 @@ fn expand(input: &DeriveInput) -> Result<TokenStream> {
     let Some(attr) = fnset_attr(&input.attrs) else {
         return Ok(fn_set);
     };
-    let param: TypeParam = attr.parse_args()?;
+    let param = attr.parse_args::<Param>()?.0;
     let t = &param.ident;
 
     let fills = fields
@@ -87,6 +130,7 @@ fn expand(input: &DeriveInput) -> Result<TokenStream> {
     let inits = fills.iter().map(|(field, fill)| {
         let value = match fill {
             Fill::With(e) => quote!(#e),
+            Fill::Const(c) => quote!(|| <#t>::#c),
             Fill::Call { method, receiver, arity } => {
                 let args: Vec<Ident> = (0..*arity).map(|i| format_ident!("a{}", i)).collect();
                 if *receiver {
@@ -113,6 +157,8 @@ fn expand(input: &DeriveInput) -> Result<TokenStream> {
     Ok(quote! {
         #fn_set
 
+        #[automatically_derived]
+
         impl #of_impl_g ::functable::FnSetOf<#t> for #name #ty_g #where_clause {
             const VTABLE: &'static Self = &Self { #(#inits),* };
         }
@@ -126,6 +172,9 @@ fn field_fill(field: &Field) -> Result<Fill> {
     };
     if let Some(e) = args.with {
         return Ok(Fill::With(e));
+    }
+    if let Some(c) = args.konst {
+        return Ok(Fill::Const(c));
     }
     let Type::BareFn(f) = &field.ty else {
         return Err(Error::new(

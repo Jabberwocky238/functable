@@ -46,8 +46,8 @@ impl Shape for Tri {
 }
 
 /// Every kind of field at once.
-#[derive(Clone, Copy, FnSet)]
-#[fnset(T: Shape)]
+#[derive(FnSet)]
+#[fnset(Shape)]
 struct ShapeFns {
     /// `This` receiver → `T::area(&T)`.
     area: fn(This<'_>) -> f64,
@@ -57,7 +57,7 @@ struct ShapeFns {
     #[fnset(method = label)]
     name: fn(This<'_>) -> &'static str,
     /// Any expression.
-    #[fnset(with = || T::SIDES)]
+    #[fnset(const = SIDES)]
     sides: fn() -> u32,
     /// Any expression, building a value of `T` and measuring it.
     #[fnset(with = |s| T::unit(s).area())]
@@ -114,7 +114,7 @@ impl Insn for Bad {
     }
 }
 
-#[derive(Clone, Copy, FnSet)]
+#[derive(FnSet)]
 #[fnset(I: Insn)]
 struct InsnFns {
     exec: fn(i64, i64) -> i64,
@@ -145,7 +145,7 @@ impl<'a> Named<'a> for Square {
     }
 }
 
-#[derive(Clone, Copy, FnSet)]
+#[derive(FnSet)]
 #[fnset(T: for<'b> Named<'b>)]
 struct NamedFns {
     name: for<'a> fn(&Cx<'a>) -> &'a str,
@@ -170,8 +170,8 @@ impl Title for Book {
     }
 }
 
-#[derive(Clone, Copy, FnSet)]
-#[fnset(T: Title + 'static)]
+#[derive(FnSet)]
+#[fnset(Title + 'static)]
 struct TitleFns {
     title: for<'a> fn(This<'a>) -> &'a str,
 }
@@ -194,8 +194,8 @@ impl Conv<i32> for Double {
     }
 }
 
-#[derive(Clone, Copy, FnSet)]
-#[fnset(T: Conv<X>)]
+#[derive(FnSet)]
+#[fnset(Conv<X>)]
 struct ConvFns<X: Copy + 'static> {
     conv: fn(X) -> X,
 }
@@ -207,7 +207,7 @@ fn generic_vtable_struct() {
 }
 
 /// Without `#[fnset(..)]` only `FnSet` is derived; `FnSetOf` is written by hand.
-#[derive(Clone, Copy, FnSet)]
+#[derive(FnSet)]
 struct Manual {
     f: fn() -> u8,
 }

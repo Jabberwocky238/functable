@@ -5,8 +5,9 @@
 ///
 /// # `#[derive(FnSet)]`
 ///
-/// Derives this trait and, given `#[fnset(T: Bound)]`, the blanket `impl<T: Bound> FnSetOf<T>`
-/// that fills every field, so the caller writes no `unsafe`:
+/// Derives this trait (with `Clone` and `Copy`: do not derive those too) and, given
+/// `#[fnset(Bound)]`, the blanket `impl<T: Bound> FnSetOf<T>` that fills every field, so the
+/// caller writes no `unsafe`:
 ///
 /// | field | filled with |
 /// |---|---|
@@ -14,6 +15,7 @@
 /// | `name: fn(ThisMut<'_>, A..) -> R` | `T::name(&mut T, a..)` |
 /// | `name: fn(A..) -> R` | `T::name(a..)` |
 /// | `#[fnset(method = m)]` | as above, calling `T::m` |
+/// | `#[fnset(const = C)]` | `|| T::C` |
 /// | `#[fnset(with = expr)]` | `expr` (may name `T`) |
 ///
 /// ```
@@ -27,12 +29,12 @@
 ///     fn grow(&mut self, by: f64) { self.0 += by; }
 /// }
 ///
-/// #[derive(Clone, Copy, FnSet)]
-/// #[fnset(T: Shape)]
+/// #[derive(FnSet)]
+/// #[fnset(Shape)]
 /// struct ShapeFns {
 ///     area: fn(This<'_>) -> f64,
 ///     grow: fn(ThisMut<'_>, f64),
-///     #[fnset(with = || T::SIDES)]
+///     #[fnset(const = SIDES)]
 ///     sides: fn() -> u32,
 /// }
 ///
@@ -41,16 +43,16 @@
 /// assert_eq!(((o.vtable().area)(o.this()), (o.vtable().sides)()), (9.0, 4));
 /// ```
 ///
-/// The parameter name and its bounds are the caller's: `#[fnset(T: for<'b> Tr<'b>)]`, or
-/// `#[fnset(T: Tr + 'static)]` when a receiver function returns a borrow of the receiver. A
+/// The parameter is `T` unless named: `#[fnset(I: Insn)]`. Bounds are free:
+/// `#[fnset(for<'b> Tr<'b>)]`, or `#[fnset(Tr + 'static)]` when a receiver function returns a borrow of the receiver. A
 /// generic vtable struct keeps its own parameters beside `T`. Without `#[fnset(..)]` only
 /// `FnSet` is derived.
 ///
 /// A field that is not a `fn` pointer needs `with`:
 ///
 /// ```compile_fail
-/// #[derive(Clone, Copy, functable::FnSet)]
-/// #[fnset(T: Default)]
+/// #[derive(functable::FnSet)]
+/// #[fnset(Default)]
 /// struct Bad { n: u32 }
 /// ```
 ///

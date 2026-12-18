@@ -28,8 +28,8 @@ impl Shape for Square { fn area(&self) -> f64 { self.0 * self.0 } }
 impl Shape for Circle { fn area(&self) -> f64 { 3.0 * self.0 * self.0 } }
 
 /// 虚表：每个函数一个字段；派生宏给所有 Shape 填好
-#[derive(Clone, Copy, FnSet)]
-#[fnset(T: Shape)]
+#[derive(FnSet)]
+#[fnset(Shape)]
 struct ShapeFns { area: fn(This<'_>) -> f64 }
 
 let (sq, ci) = (Square(2.0), Circle(1.0));
@@ -49,8 +49,8 @@ struct Cat(u8);
 impl Named for Dog { fn name(&self) -> &'static str { "dog" } }
 impl Named for Cat { fn name(&self) -> &'static str { "cat" } }
 
-#[derive(Clone, Copy, FnSet)]
-#[fnset(T: Named)]
+#[derive(FnSet)]
+#[fnset(Named)]
 struct NamedFns { name: fn(This<'_>) -> &'static str }
 
 let dog: Virtual<'_, NamedFns, Dog> = Virtual::new(Dog);
@@ -72,8 +72,8 @@ impl Insn for Mul { fn exec(a: i64, b: i64) -> i64 { a * b } }
 impl Insn for Neg { fn exec(a: i64, _: i64) -> i64 { -a } }
 impl Insn for Bad { fn exec(_: i64, _: i64) -> i64 { 0 } }
 
-#[derive(Clone, Copy, FnSet)]
-#[fnset(T: Insn)]
+#[derive(FnSet)]
+#[fnset(Insn)]
 struct InsnFns { exec: fn(i64, i64) -> i64 }
 
 // 操作码 = 在列表里的位置；整张表编译期算好
@@ -101,8 +101,8 @@ struct Plain; struct Xor;
 impl Codec for Plain { fn encode(x: u32) -> u32 { x } }
 impl Codec for Xor { fn encode(x: u32) -> u32 { x ^ 0xff } }
 
-#[derive(Clone, Copy, FnSet)]
-#[fnset(T: Codec)]
+#[derive(FnSet)]
+#[fnset(Codec)]
 struct CodecFns { encode: fn(u32) -> u32 }
 
 let mut codecs: FnTable<&str, CodecFns> = FnTable::new();
@@ -116,8 +116,8 @@ assert!(codecs.get("zip").is_none());
 
 ## `#[derive(FnSet)]`
 
-派生宏（来自子 crate `functable-macros`，经主包重导出为 `functable::FnSet`）生成 `impl FnSet`；
-写了 `#[fnset(T: 约束)]` 时再生成泛型实现 `impl<T: 约束> FnSetOf<T>`：
+派生宏（来自子 crate `functable-macros`，经主包重导出为 `functable::FnSet`）生成 `impl FnSet`，
+顺带 `Clone`、`Copy`（只写这一个派生即可）；写了 `#[fnset(约束)]` 时再生成泛型实现 `impl<T: 约束> FnSetOf<T>`：
 
 | 字段 | 填入 |
 |---|---|
@@ -125,9 +125,10 @@ assert!(codecs.get("zip").is_none());
 | `name: fn(ThisMut<'_>, A..) -> R` | `T::name(&mut T, a..)` |
 | `name: fn(A..) -> R` | `T::name(a..)` |
 | `#[fnset(method = m)]` | 同上，改调 `T::m` |
+| `#[fnset(const = C)]` | `|| T::C` |
 | `#[fnset(with = expr)]` | `expr` 原样（可以引用 `T`） |
 
-类型参数名和约束由你写：`#[fnset(T: for<'b> Tr<'b>)]`、`#[fnset(T: Tr + 'static)]`。
+类型参数默认叫 `T`，要改名就写 `#[fnset(I: Insn)]`；约束随意：`#[fnset(for<'b> Tr<'b>)]`、`#[fnset(Tr + 'static)]`。
 不写 `#[fnset(..)]` 时只派生 `FnSet`。它生成的代码，手写出来是这样：
 
 ```rust
