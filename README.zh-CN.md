@@ -7,7 +7,7 @@
 | 组件 | 作用 |
 |---|---|
 | `FnSet` | 虚表：字段全是 `fn` 指针的 `Copy` 结构体 |
-| `#[derive(FnSet)]` | 生成 `FnSet` 和泛型 `FnSetOf<T>` 实现，不用写 `unsafe` |
+| `#[derive(Clone, Copy, FnSet)]` | 生成 `FnSet` 和泛型 `FnSetOf<T>` 实现，不用写 `unsafe` |
 | `FnSetOf<T>` | 给类型 `T` 填表；`const VTABLE: &'static Self` 是编译期常量，同一个 `T` 全程序只有一份 |
 | `This` / `ThisMut` | 虚函数收到的擦除后的接收者，`unsafe cast::<T>()` 还原 |
 | `Obj` / `ObjMut` | 胖指针 `(数据, &虚表)`：手写的 `&dyn` |
@@ -28,7 +28,7 @@ impl Shape for Square { fn area(&self) -> f64 { self.0 * self.0 } }
 impl Shape for Circle { fn area(&self) -> f64 { 3.0 * self.0 * self.0 } }
 
 /// 虚表：每个函数一个字段；派生宏给所有 Shape 填好
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(Shape)]
 struct ShapeFns { area: fn(This<'_>) -> f64 }
 
@@ -49,7 +49,7 @@ struct Cat(u8);
 impl Named for Dog { fn name(&self) -> &'static str { "dog" } }
 impl Named for Cat { fn name(&self) -> &'static str { "cat" } }
 
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(Named)]
 struct NamedFns { name: fn(This<'_>) -> &'static str }
 
@@ -72,7 +72,7 @@ impl Insn for Mul { fn exec(a: i64, b: i64) -> i64 { a * b } }
 impl Insn for Neg { fn exec(a: i64, _: i64) -> i64 { -a } }
 impl Insn for Bad { fn exec(_: i64, _: i64) -> i64 { 0 } }
 
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(Insn)]
 struct InsnFns { exec: fn(i64, i64) -> i64 }
 
@@ -101,7 +101,7 @@ struct Plain; struct Xor;
 impl Codec for Plain { fn encode(x: u32) -> u32 { x } }
 impl Codec for Xor { fn encode(x: u32) -> u32 { x ^ 0xff } }
 
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(Codec)]
 struct CodecFns { encode: fn(u32) -> u32 }
 
@@ -114,10 +114,10 @@ assert_eq!((codecs[slot].encode)(1), 0xfe); // ……热路径按槽位直取
 assert!(codecs.get("zip").is_none());
 ```
 
-## `#[derive(FnSet)]`
+## `#[derive(Clone, Copy, FnSet)]`
 
-派生宏（来自子 crate `functable-macros`，经主包重导出为 `functable::FnSet`）生成 `impl FnSet`，
-顺带 `Clone`、`Copy`（只写这一个派生即可）；写了 `#[fnset(约束)]` 时再生成泛型实现 `impl<T: 约束> FnSetOf<T>`：
+派生宏（来自子 crate `functable-macros`，经主包重导出为 `functable::FnSet`）生成 `impl FnSet`
+（`Clone`、`Copy` 照常自己派生）；写了 `#[fnset(约束)]` 时再生成泛型实现 `impl<T: 约束> FnSetOf<T>`：
 
 | 字段 | 填入 |
 |---|---|

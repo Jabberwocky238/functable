@@ -8,7 +8,7 @@ Hand-written function-pointer tables for Rust: vtables, jump tables, keyed regis
 | piece | what it is |
 |---|---|
 | `FnSet` | the vtable: a `Copy` struct whose fields are `fn` pointers |
-| `#[derive(FnSet)]` | writes `FnSet` and the blanket `FnSetOf<T>` for you, no `unsafe` |
+| `#[derive(Clone, Copy, FnSet)]` | writes `FnSet` and the blanket `FnSetOf<T>` for you, no `unsafe` |
 | `FnSetOf<T>` | fills it for `T`; `const VTABLE: &'static Self` is a compile-time constant, one copy per `T` |
 | `This` / `ThisMut` | the erased receiver a vtable function gets; `unsafe cast::<T>()` turns it back |
 | `Obj` / `ObjMut` | fat pointer `(data, &vtable)`: a hand-made `&dyn` |
@@ -29,7 +29,7 @@ impl Shape for Square { fn area(&self) -> f64 { self.0 * self.0 } }
 impl Shape for Circle { fn area(&self) -> f64 { 3.0 * self.0 * self.0 } }
 
 /// The vtable: one field per function; the derive fills it for every `Shape`.
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(Shape)]
 struct ShapeFns { area: fn(This<'_>) -> f64 }
 
@@ -50,7 +50,7 @@ struct Cat(u8);
 impl Named for Dog { fn name(&self) -> &'static str { "dog" } }
 impl Named for Cat { fn name(&self) -> &'static str { "cat" } }
 
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(Named)]
 struct NamedFns { name: fn(This<'_>) -> &'static str }
 
@@ -73,7 +73,7 @@ impl Insn for Mul { fn exec(a: i64, b: i64) -> i64 { a * b } }
 impl Insn for Neg { fn exec(a: i64, _: i64) -> i64 { -a } }
 impl Insn for Bad { fn exec(_: i64, _: i64) -> i64 { 0 } }
 
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(Insn)]
 struct InsnFns { exec: fn(i64, i64) -> i64 }
 
@@ -102,7 +102,7 @@ struct Plain; struct Xor;
 impl Codec for Plain { fn encode(x: u32) -> u32 { x } }
 impl Codec for Xor { fn encode(x: u32) -> u32 { x ^ 0xff } }
 
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(Codec)]
 struct CodecFns { encode: fn(u32) -> u32 }
 
@@ -115,10 +115,10 @@ assert_eq!((codecs[slot].encode)(1), 0xfe); // …then index by slot on the hot 
 assert!(codecs.get("zip").is_none());
 ```
 
-## `#[derive(FnSet)]`
+## `#[derive(Clone, Copy, FnSet)]`
 
 The derive (from the `functable-macros` sub-crate, re-exported as `functable::FnSet`) writes
-`impl FnSet` (plus `Clone` and `Copy`, so it is the only derive needed) and, given `#[fnset(Bound)]`,
+`impl FnSet` (derive `Clone` and `Copy` beside it) and, given `#[fnset(Bound)]`,
 the blanket `impl<T: Bound> FnSetOf<T>`:
 
 | field | filled with |

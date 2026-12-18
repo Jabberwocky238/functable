@@ -100,17 +100,7 @@ fn expand(input: &DeriveInput) -> Result<TokenStream> {
     };
 
     let (impl_g, ty_g, where_clause) = input.generics.split_for_impl();
-    // A struct of `fn` pointers is always `Copy`: derive both here, so one derive is enough.
     let fn_set = quote! {
-        #[automatically_derived]
-        impl #impl_g ::core::clone::Clone for #name #ty_g #where_clause {
-            #[inline]
-            fn clone(&self) -> Self {
-                *self
-            }
-        }
-        #[automatically_derived]
-        impl #impl_g ::core::marker::Copy for #name #ty_g #where_clause {}
         #[automatically_derived]
         impl #impl_g ::functable::FnSet for #name #ty_g #where_clause {}
     };

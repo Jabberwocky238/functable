@@ -3,9 +3,9 @@
 /// A set of function pointers: the hand-written vtable. Implement it on a `Copy` struct whose
 /// fields are `fn` pointers; the struct is the whole interface.
 ///
-/// # `#[derive(FnSet)]`
+/// # `#[derive(Clone, Copy, FnSet)]`
 ///
-/// Derives this trait (with `Clone` and `Copy`: do not derive those too) and, given
+/// Derives this trait (`Clone` and `Copy` stay the caller's to derive) and, given
 /// `#[fnset(Bound)]`, the blanket `impl<T: Bound> FnSetOf<T>` that fills every field, so the
 /// caller writes no `unsafe`:
 ///
@@ -29,7 +29,7 @@
 ///     fn grow(&mut self, by: f64) { self.0 += by; }
 /// }
 ///
-/// #[derive(FnSet)]
+/// #[derive(Clone, Copy, FnSet)]
 /// #[fnset(Shape)]
 /// struct ShapeFns {
 ///     area: fn(This<'_>) -> f64,
@@ -51,7 +51,7 @@
 /// A field that is not a `fn` pointer needs `with`:
 ///
 /// ```compile_fail
-/// #[derive(functable::FnSet)]
+/// #[derive(Clone, Copy, functable::FnSet)]
 /// #[fnset(Default)]
 /// struct Bad { n: u32 }
 /// ```

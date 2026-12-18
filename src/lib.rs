@@ -9,7 +9,7 @@
 //! | piece | what it is |
 //! |---|---|
 //! | [`FnSet`] | the vtable: a `Copy` struct whose fields are `fn` pointers |
-//! | `#[derive(FnSet)]` | writes [`FnSet`] and the blanket [`FnSetOf<T>`], no `unsafe` |
+//! | `#[derive(Clone, Copy, FnSet)]` | writes [`FnSet`] and the blanket [`FnSetOf<T>`], no `unsafe` |
 //! | [`FnSetOf<T>`] | how to fill it for `T`, as a constant: no allocation, no `static` |
 //! | [`This`] / [`ThisMut`] | the erased receiver a vtable function gets |
 //! | [`Obj`] / [`ObjMut`] | fat pointer: `(data, &vtable)`, a hand-made `&dyn` |
@@ -25,7 +25,7 @@
 //! struct Square(f64);
 //! impl Shape for Square { fn area(&self) -> f64 { self.0 * self.0 } }
 //!
-//! #[derive(FnSet)]
+//! #[derive(Clone, Copy, FnSet)]
 //! #[fnset(Shape)]
 //! struct ShapeFns { area: fn(This<'_>) -> f64 }
 //!

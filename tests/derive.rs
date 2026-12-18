@@ -1,4 +1,4 @@
-//! `#[derive(FnSet)]`: every kind of field, and the generated sets used through the library.
+//! `#[derive(Clone, Copy, FnSet)]`: every kind of field, and the generated sets used through the library.
 
 use functable::{FnSet, FnSetOf, JumpTable, Obj, ObjMut, Thin, This, ThisMut, TypeRow, Virtual};
 
@@ -46,7 +46,7 @@ impl Shape for Tri {
 }
 
 /// Every kind of field at once.
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(Shape)]
 struct ShapeFns {
     /// `This` receiver → `T::area(&T)`.
@@ -114,7 +114,7 @@ impl Insn for Bad {
     }
 }
 
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(I: Insn)]
 struct InsnFns {
     exec: fn(i64, i64) -> i64,
@@ -145,7 +145,7 @@ impl<'a> Named<'a> for Square {
     }
 }
 
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(T: for<'b> Named<'b>)]
 struct NamedFns {
     name: for<'a> fn(&Cx<'a>) -> &'a str,
@@ -170,7 +170,7 @@ impl Title for Book {
     }
 }
 
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(Title + 'static)]
 struct TitleFns {
     title: for<'a> fn(This<'a>) -> &'a str,
@@ -194,7 +194,7 @@ impl Conv<i32> for Double {
     }
 }
 
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 #[fnset(Conv<X>)]
 struct ConvFns<X: Copy + 'static> {
     conv: fn(X) -> X,
@@ -207,7 +207,7 @@ fn generic_vtable_struct() {
 }
 
 /// Without `#[fnset(..)]` only `FnSet` is derived; `FnSetOf` is written by hand.
-#[derive(FnSet)]
+#[derive(Clone, Copy, FnSet)]
 struct Manual {
     f: fn() -> u8,
 }
