@@ -88,3 +88,101 @@ impl<'a> ThisMut<'a> {
         unsafe { This::from_ptr(self.ptr) }
     }
 }
+
+/// A shared borrow of a slice of values of one type the vtable knows: the receiver of a batch
+/// function. Turned back with [`cast::<T>`](Self::cast); produced by
+/// [`Buckets`](crate::Buckets).
+#[derive(Clone, Copy)]
+pub struct ThisSlice<'a> {
+    ptr: NonNull<()>,
+    len: usize,
+    _borrow: PhantomData<&'a ()>,
+}
+
+impl<'a> ThisSlice<'a> {
+    /// # Safety
+    /// `ptr` must point to `len` initialised values of one type, borrowed (shared) for `'a`.
+    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+    pub(crate) unsafe fn from_raw(ptr: NonNull<()>, len: usize) -> Self {
+        Self {
+            ptr,
+            len,
+            _borrow: PhantomData,
+        }
+    }
+
+    /// The values, as the `T`s they are.
+    ///
+    /// # Safety
+    /// Same as [`This::cast`].
+    #[inline]
+    pub unsafe fn cast<T>(self) -> &'a [T] {
+        // SAFETY: the caller vouches for `T`; `len` values borrowed for `'a`.
+        unsafe { core::slice::from_raw_parts(self.ptr.cast::<T>().as_ptr(), self.len) }
+    }
+
+    pub fn len(self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+    pub(crate) fn ptr(self) -> NonNull<()> {
+        self.ptr
+    }
+}
+
+/// An exclusive borrow of a slice of values of one type; see [`ThisSlice`].
+pub struct ThisSliceMut<'a> {
+    ptr: NonNull<()>,
+    len: usize,
+    _borrow: PhantomData<&'a mut ()>,
+}
+
+impl<'a> ThisSliceMut<'a> {
+    /// # Safety
+    /// `ptr` must point to `len` initialised values of one type, borrowed exclusively for `'a`.
+    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+    pub(crate) unsafe fn from_raw(ptr: NonNull<()>, len: usize) -> Self {
+        Self {
+            ptr,
+            len,
+            _borrow: PhantomData,
+        }
+    }
+
+    /// The values, as the `T`s they are.
+    ///
+    /// # Safety
+    /// Same as [`This::cast`].
+    #[inline]
+    pub unsafe fn cast<T>(self) -> &'a mut [T] {
+        // SAFETY: the caller vouches for `T`; `len` values exclusively borrowed for `'a`.
+        unsafe { core::slice::from_raw_parts_mut(self.ptr.cast::<T>().as_ptr(), self.len) }
+    }
+
+    /// A shorter exclusive borrow.
+    pub fn reborrow(&mut self) -> ThisSliceMut<'_> {
+        ThisSliceMut {
+            ptr: self.ptr,
+            len: self.len,
+            _borrow: PhantomData,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
+    pub(crate) fn ptr(&self) -> NonNull<()> {
+        self.ptr
+    }
+}

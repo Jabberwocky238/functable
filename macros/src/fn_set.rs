@@ -4,6 +4,7 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::parse::{Parse, ParseStream};
 use syn::spanned::Spanned;
+use crate::threads::threads_type;
 use syn::punctuated::Punctuated;
 use syn::{
     Attribute, Data, DeriveInput, Error, Expr, Field, Fields, Ident, Result, Token, Type,
@@ -100,16 +101,21 @@ fn expand(input: &DeriveInput) -> Result<TokenStream> {
     };
 
     let (impl_g, ty_g, where_clause) = input.generics.split_for_impl();
+    let param = fnset_attr(&input.attrs).map(|a| a.parse_args::<Param>()).transpose()?.map(|p| p.0);
+    // The thread constraint follows the bound: `#[fnset(Shape + Send + Sync)]` admits only
+    // `Send + Sync` types; without `#[fnset(..)]`, every type.
+    let threads = threads_type(param.iter().flat_map(|p| &p.bounds));
     let fn_set = quote! {
         #[automatically_derived]
-        impl #impl_g ::functable::FnSet for #name #ty_g #where_clause {}
+        impl #impl_g ::functable::FnSet for #name #ty_g #where_clause {
+            type Threads = #threads;
+        }
     };
 
-    // Without `#[fnset(T: Bound)]` only `FnSet` is implemented; `FnSetOf` is left to the user.
-    let Some(attr) = fnset_attr(&input.attrs) else {
+    // Without `#[fnset(..)]` only `FnSet` is implemented; `FnSetOf` is left to the user.
+    let Some(param) = param else {
         return Ok(fn_set);
     };
-    let param = attr.parse_args::<Param>()?.0;
     let t = &param.ident;
 
     let fills = fields

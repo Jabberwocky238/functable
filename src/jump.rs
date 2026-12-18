@@ -151,7 +151,9 @@ mod tests {
     struct OpFns {
         run: fn(i64, i64) -> i64,
     }
-    impl FnSet for OpFns {}
+    impl FnSet for OpFns {
+        type Threads = crate::Local;
+    }
     impl<T: Op> FnSetOf<T> for OpFns {
         const VTABLE: &'static Self = &OpFns { run: T::run };
     }

@@ -206,7 +206,9 @@ fn run_dyn(code: &[(&dyn DynInsn, i64)], vm: &mut Vm) {
 struct ObjFns {
     exec: fn(This<'_>, &mut Vm),
 }
-impl FnSet for ObjFns {}
+impl FnSet for ObjFns {
+    type Threads = functable::Local;
+}
 struct WithArg<T>(i64, core::marker::PhantomData<T>);
 impl<T: Insn> FnSetOf<WithArg<T>> for ObjFns {
     // SAFETY: only paired with a `WithArg<T>`.

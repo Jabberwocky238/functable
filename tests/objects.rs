@@ -7,15 +7,21 @@
 //! | `obj` | [`Obj`], shuffled: the same, with a hand-written vtable |
 //! | `obj sorted` | [`Obj`]s sorted by [`Obj::type_key`]: runs of one target, branch predicts |
 //! | `buckets` | one `Vec<T>` per type, a monomorphic loop each: no indirect call, inlined |
+//! | `Buckets batch` | [`Buckets`] + generated `ShapeBatch::area`: one indirect call per type |
+//! | `Buckets slices` | [`Buckets::slice`] per type into generic code: monomorphic, inlined |
 //!
 //! `cargo test --release --test objects -- --ignored --nocapture`.
 
 use std::hint::black_box;
 use std::time::Instant;
 
-use functable::{FnSet, Obj, This};
+use std::cell::RefCell;
 
+use functable::{Buckets, Obj, vtable};
+
+#[vtable]
 trait Shape {
+    #[batch]
     fn area(&self) -> f64;
 }
 
@@ -45,12 +51,6 @@ impl Shape for Tri {
     }
 }
 
-#[derive(Clone, Copy, FnSet)]
-#[fnset(Shape)]
-struct ShapeFns {
-    area: fn(This<'_>) -> f64,
-}
-
 enum AnyShape {
     Square(Square),
     Circle(Circle),
@@ -70,7 +70,7 @@ impl AnyShape {
 }
 
 /// Per-type storage: the shapes split by type up front.
-struct Buckets {
+struct ByType {
     squares: Vec<Square>,
     circles: Vec<Circle>,
     rects: Vec<Rect>,
@@ -81,10 +81,10 @@ fn sum<T: Shape>(xs: &[T]) -> f64 {
     xs.iter().map(Shape::area).sum()
 }
 
-impl Buckets {
+impl ByType {
     fn new(n: usize) -> Self {
         let f = |i: usize| f64::from(u32::try_from(i % 10).unwrap());
-        Buckets {
+        ByType {
             squares: (0..n).map(|i| Square(f(i))).collect(),
             circles: (0..n).map(|i| Circle(f(i + 1))).collect(),
             rects: (0..n).map(|i| Rect(f(i), f(i + 2))).collect(),
@@ -97,8 +97,8 @@ impl Buckets {
     }
 
     /// Every shape as an `Obj`, in a shuffled order (xorshift, fixed seed).
-    fn shuffled_objs(&self) -> Vec<Obj<'_, ShapeFns>> {
-        let mut v: Vec<Obj<'_, ShapeFns>> = Vec::new();
+    fn shuffled_objs(&self) -> Vec<Obj<'_, ShapeVtable>> {
+        let mut v: Vec<Obj<'_, ShapeVtable>> = Vec::new();
         v.extend(self.squares.iter().map(Obj::new));
         v.extend(self.circles.iter().map(Obj::new));
         v.extend(self.rects.iter().map(Obj::new));
@@ -139,13 +139,14 @@ fn shuffle<T>(v: &mut [T]) {
     }
 }
 
-fn sum_objs(objs: &[Obj<'_, ShapeFns>]) -> f64 {
-    objs.iter()
-        .map(|o| {
-            let (v, this) = o.parts();
-            (v.area)(this)
-        })
-        .sum()
+/// The library container holding the same shapes.
+fn lib_buckets(b: &ByType) -> Buckets<ShapeVtable> {
+    let mut lib = Buckets::new();
+    b.squares.iter().for_each(|s| lib.push(Square(s.0)));
+    b.circles.iter().for_each(|s| lib.push(Circle(s.0)));
+    b.rects.iter().for_each(|s| lib.push(Rect(s.0, s.1)));
+    b.tris.iter().for_each(|s| lib.push(Tri(s.0, s.1)));
+    lib
 }
 
 fn time(name: &str, run: &dyn Fn() -> f64) -> f64 {
@@ -156,24 +157,35 @@ fn time(name: &str, run: &dyn Fn() -> f64) -> f64 {
         out = run();
         best = best.min(t.elapsed().as_micros());
     }
-    println!("{name:<12} {best:>8} µs   result {out}");
+    println!("{name:<14} {best:>8} µs   result {out}");
     out
 }
 
 /// Sums the collection every way through `each`; returns every result.
 fn all_ways(n: usize, each: &dyn Fn(&str, &dyn Fn() -> f64) -> f64) -> Vec<f64> {
-    let b = Buckets::new(n);
+    let b = ByType::new(n);
     let enums = b.shuffled_enums();
     let dyns = b.shuffled_dyns();
     let objs = b.shuffled_objs();
     let mut sorted = objs.clone();
     sorted.sort_by_key(|o| o.type_key());
+    let lib = lib_buckets(&b);
+    let out = RefCell::new(vec![0.0; lib.len()]);
     vec![
         each("enum", &|| black_box(&enums).iter().map(AnyShape::area).sum()),
         each("dyn", &|| black_box(&dyns).iter().map(|s| s.area()).sum()),
-        each("obj", &|| sum_objs(black_box(&objs))),
-        each("obj sorted", &|| sum_objs(black_box(&sorted))),
+        each("obj", &|| sum(black_box(&objs))),
+        each("obj sorted", &|| sum(black_box(&sorted))),
         each("buckets", &|| black_box(&b).total()),
+        each("Buckets batch", &|| {
+            let mut out = out.borrow_mut();
+            ShapeBatch::area(black_box(&lib), &mut out);
+            out.iter().sum()
+        }),
+        each("Buckets slices", &|| {
+            let lib = black_box(&lib);
+            sum(lib.slice::<Square>()) + sum(lib.slice::<Circle>()) + sum(lib.slice::<Rect>()) + sum(lib.slice::<Tri>())
+        }),
     ]
 }
 

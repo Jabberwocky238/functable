@@ -134,7 +134,9 @@ mod tests {
     struct IdFns {
         id: fn() -> u32,
     }
-    impl FnSet for IdFns {}
+    impl FnSet for IdFns {
+        type Threads = crate::Local;
+    }
     impl<T: Id> FnSetOf<T> for IdFns {
         const VTABLE: &'static Self = &IdFns { id: || T::ID };
     }

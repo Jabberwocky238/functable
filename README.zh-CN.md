@@ -6,15 +6,121 @@
 
 | 组件 | 作用 |
 |---|---|
+| `#[vtable]` | 挂在 trait 上：生成虚表、让句柄实现该 trait、生成批量调用；泛型代码同时接收具体类型和句柄 |
 | `FnSet` | 虚表：字段全是 `fn` 指针的 `Copy` 结构体 |
-| `#[derive(Clone, Copy, FnSet)]` | 生成 `FnSet` 和泛型 `FnSetOf<T>` 实现，不用写 `unsafe` |
+| `#[derive(FnSet)]` | 生成 `FnSet` 和泛型 `FnSetOf<T>` 实现，不用写 `unsafe` |
 | `FnSetOf<T>` | 给类型 `T` 填表；`const VTABLE: &'static Self` 是编译期常量，同一个 `T` 全程序只有一份 |
 | `This` / `ThisMut` | 虚函数收到的擦除后的接收者，`unsafe cast::<T>()` 还原 |
 | `Obj` / `ObjMut` | 胖指针 `(数据, &虚表)`：手写的 `&dyn`；`type_key` 用于按类型排序 / 分组 |
 | `Virtual` / `Thin` / `ThinMut` | C++ vptr 布局：虚表指针存在对象前面，句柄只有一个字长 |
 | `TypeList` / `TypeRow` / `types!` | 编译期类型列表；位置即编号，`ROW` 是编译期算好的虚表数组，`dispatch` 展开成内联的 `match` |
 | `JumpTable<V, N>` | 稠密 `[V; N]`，可在 `const` 里构造；`N = 256` 时 `byte(u8)` 无边界检查 |
+| `Buckets<V>`（`alloc`） | 按类型存放的值：按类型取切片给泛型代码，批量调用时每种类型一次间接调用 |
+| `Threads<SEND, SYNC>` | 表接纳哪些类型，从而决定哪些句柄能跨线程 |
 | `FnTable<K, V>` / `Slot`（`alloc`） | 运行期注册表（插件、文件里读到的名字），槽位稳定，热路径按槽位直取 |
+
+## `#[vtable]`：一个 trait，静态和动态分派都能用
+
+在 trait 上加 `#[vtable]`，**泛型代码就能同时接收**具体类型（单态化、内联）和句柄（经手写虚表动态分派）。
+业务逻辑写一次 `fn f<S: Shape>`：类型已知的地方走快路径，只有类型确实要到运行时才知道时才付函数指针的代价。
+
+```rust
+use functable::{vtable, Buckets, Obj};
+
+#[vtable]
+trait Shape {
+    fn area(&self) -> f64;
+    #[batch]
+    fn scaled(&self, k: f64) -> f64;
+}
+struct Square(f64);
+struct Circle(f64);
+impl Shape for Square {
+    fn area(&self) -> f64 { self.0 * self.0 }
+    fn scaled(&self, k: f64) -> f64 { self.area() * k }
+}
+impl Shape for Circle {
+    fn area(&self) -> f64 { 3.0 * self.0 * self.0 }
+    fn scaled(&self, k: f64) -> f64 { self.area() * k }
+}
+
+fn total<S: Shape>(xs: &[S]) -> f64 { xs.iter().map(Shape::area).sum() }
+
+let squares = [Square(1.0), Square(2.0)];
+assert_eq!(total(&squares), 5.0);                  // 静态：单态化
+
+let c = Circle(1.0);
+let mixed: [Obj<'_, ShapeVtable>; 2] = [Obj::new(&squares[0]), Obj::new(&c)];
+assert_eq!(total(&mixed), 4.0);                    // 动态：同一个函数
+
+// 批量：按类型存放，每种类型一次间接调用，内部是单态循环
+let mut b: Buckets<ShapeVtable> = Buckets::new();
+b.push(Square(1.0)); b.push(Circle(1.0)); b.push(Square(2.0));
+let mut out = vec![0.0; b.len()];
+ShapeBatch::scaled(&b, 10.0, &mut out);            // `ShapeBatch` 由宏生成
+assert_eq!(out, [10.0, 40.0, 30.0]);               // 分桶顺序：先方形，后圆形
+assert_eq!(total(b.slice::<Square>()), 5.0);       // 按类型取切片：单态化
+```
+
+对 `trait Shape` 生成的内容：
+
+| 生成项 | 说明 |
+|---|---|
+| `ShapeVtable` | 虚表：每个方法一个字段（接收者为 `This` / `ThisMut`），每个 `#[batch]` 方法再加一个 `<m>_batch` |
+| `impl FnSetOf<T: Shape>` | 填表；有方法返回借用 `self` 的值时追加 `T: 'static` |
+| `impl Shape for ObjMut / ThinMut` | 总是生成 |
+| `impl Shape for Obj / Thin` | 仅当所有方法都是 `&self`（它们只借出 `&T`） |
+| `trait ShapeBatch` 及其对 `Buckets<ShapeVtable>` 的实现 | 有 `#[batch]` 方法时生成；`&self` 方法把每个值的结果写进 `out`，`&mut self` 方法原地执行；参数会传给每个值，所以必须是 `Copy` |
+| `type Threads` | 由父 trait 决定，见[多线程](#多线程) |
+
+规则与 `dyn` 相同：不带 `self` 的方法、泛型方法、签名里用到 `Self` 的方法进不了虚表，给它加 `where Self: Sized`
+和默认实现即可（句柄使用默认实现）。关联常量需要默认值。表的条目若不是"一个方法一项"（如跳转表里不带接收者的函数、
+来自多个 trait 的条目），用 `#[derive(FnSet)]`。
+
+## 多线程
+
+擦除类型的同时，编译器也就不知道它是否 `Send` / `Sync` 了，所以每张表都要声明自己接纳什么样的类型：
+`type Threads = Threads<SEND, SYNC>`。句柄只接受满足条件的类型（在值进入句柄时检查：`Obj::new`、`Buckets::push` 等），
+相应地，它们可以像所代表的引用一样跨线程：
+
+| 句柄 | 何时 `Send` | 何时 `Sync` |
+|---|---|---|
+| `Obj`、`Thin`、`Bucket`（相当于 `&T`） | `SYNC` | `SYNC` |
+| `ObjMut`、`ThinMut`、`BucketMut`（相当于 `&mut T`） | `SEND` | `SYNC` |
+| `Buckets`（持有 `T`） | `SEND` | `SYNC` |
+
+`#[vtable]` 从父 trait 读取约束（`trait Job: Send + Sync`），`#[derive(FnSet)]` 从约束里读取（`#[fnset(Job + Send + Sync)]`）；
+都没写时为 `Local`：接纳所有类型，句柄不能离开所在线程。虚表本身是不可变常量，不需要任何锁。
+
+并行批量处理：把一种类型的值切成几段，每段交给一个作用域线程。
+
+```rust
+use functable::{vtable, Buckets};
+
+#[vtable]
+trait Job: Send + Sync {
+    #[batch]
+    fn run(&mut self, step: u64);
+}
+struct Counter(u64);
+impl Job for Counter { fn run(&mut self, step: u64) { self.0 += step; } }
+
+let mut b: Buckets<JobVtable> = Buckets::new();
+for i in 0..1000 { b.push(Counter(i)); }
+std::thread::scope(|s| {
+    for g in b.groups_mut() {
+        for mut chunk in g.chunks_mut(256) {
+            s.spawn(move || {
+                let v = chunk.vtable();
+                (v.run_batch)(chunk.items_mut(), 1);
+            });
+        }
+    }
+});
+assert_eq!(b.slice::<Counter>().iter().map(|c| c.0).sum::<u64>(), 499_500 + 1000);
+```
+
+以下各节是 `#[vtable]` 底下的各层。
 
 ## 虚表与胖指针
 
@@ -129,7 +235,8 @@ assert!(codecs.get("zip").is_none());
 | `#[fnset(with = expr)]` | `expr` 原样（可以引用 `T`） |
 
 类型参数默认叫 `T`，要改名就写 `#[fnset(I: Insn)]`；约束随意：`#[fnset(for<'b> Tr<'b>)]`、`#[fnset(Tr + 'static)]`。
-不写 `#[fnset(..)]` 时只派生 `FnSet`。它生成的代码，手写出来是这样：
+约束里写了 `Send` / `Sync` 就决定[线程约束](#多线程)（`#[fnset(Job + Send + Sync)]`）。
+不写 `#[fnset(..)]` 时只派生 `FnSet`（约束为 `Local`）。它生成的代码，手写出来是这样：
 
 ```rust
 use functable::{FnSet, FnSetOf, This, ThisMut};
@@ -138,7 +245,9 @@ trait Shape { const SIDES: u32; fn area(&self) -> f64; fn grow(&mut self, by: f6
 
 #[derive(Clone, Copy)]
 struct ShapeFns { area: fn(This<'_>) -> f64, grow: fn(ThisMut<'_>, f64), sides: fn() -> u32 }
-impl FnSet for ShapeFns {}
+impl FnSet for ShapeFns {
+    type Threads = functable::Local;
+}
 impl<T: Shape> FnSetOf<T> for ShapeFns {
     // SAFETY: 这张表只会和 T 配对
     const VTABLE: &'static Self = &ShapeFns {
@@ -158,8 +267,8 @@ impl<T: Shape> FnSetOf<T> for ShapeFns {
 | 机器 | Apple M5 Max，18 核（6 性能核 + 12 能效核），128 GiB，macOS 26.6 |
 | 工具链 | `rustc 1.102.0-nightly (064405c5f 2026-12-02)`，`aarch64-apple-darwin` |
 | 构建 | `cargo test --release`（默认 release 配置：`opt-level = 3`，无 LTO，16 个代码生成单元） |
-| 代码 | 提交 `d9b8d93` |
-| 负载 | 测量期间负载平均值约 11（机器上有别的任务）：±1 ms 以内视为噪声 |
+| 代码 | functable 0.2.0 |
+| 负载 | 测量期间负载平均值约 17 – 20（机器上有别的任务）：±1 ms 以内视为噪声 |
 
 ### 方法
 
@@ -181,30 +290,30 @@ cargo test --release --features nightly --test dispatch -- --ignored --nocapture
 
 | 方式 | 测的是什么 | 第 1 轮 | 第 2 轮 | 第 3 轮 | 中位数 | ns / 个 | 速度 / `match` |
 |---|---|--:|--:|--:|--:|--:|--:|
-| `match` | 对操作码 `match`，处理函数内联 | 8.05 | 8.32 | 9.95 | **8.32** | 0.69 | 1.00× |
-| `jump` | 中心循环里 `JumpTable::byte` 查表 + 间接调用 | 14.33 | 13.76 | 14.08 | **14.08** | 1.17 | 0.59× |
-| `threaded` | 程序预解码成 `fn` 指针，循环里间接调用 | 13.80 | 13.19 | 13.25 | **13.25** | 1.10 | 0.63× |
-| `dyn` | 每条指令一个 `&dyn Trait` | 14.57 | 14.48 | 14.75 | **14.57** | 1.21 | 0.57× |
-| `thin` | 每条指令一个单字长 `Thin` 句柄 | 14.35 | 14.58 | 13.85 | **14.35** | 1.20 | 0.58× |
-| `typelist` | ① `TypeList::dispatch`：展开成 `match`，虚表为常量 | 9.00 | 9.00 | 8.12 | **9.00** | 0.75 | 0.92× |
-| `super+match` | ③ 合并后的程序，用 `match` 跑 | 2.37 | 2.44 | 2.44 | **2.44** | 0.20 | 3.41× |
-| `super+jump` | ③ 合并后的程序，用 `JumpTable` 跑 | 2.86 | 2.83 | 2.84 | **2.84** | 0.24 | 2.93× |
-| `super+typelist` | ③ 合并后的程序，用 `TypeList::dispatch` 跑 | 3.31 | 3.08 | 3.52 | **3.31** | 0.28 | 2.51× |
-| `tail` | ② 处理函数之间 `become` 尾调用 | 10.36 | 10.39 | 10.03 | **10.36** | 0.86 | 0.80× |
-| `super+tail` | ② + ③ | 2.20 | 2.20 | 2.13 | **2.20** | 0.18 | 3.79× |
+| `match` | 对操作码 `match`，处理函数内联 | 8.64 | 8.82 | 9.45 | **8.82** | 0.74 | 1.00× |
+| `jump` | 中心循环里 `JumpTable::byte` 查表 + 间接调用 | 14.06 | 14.53 | 13.76 | **14.06** | 1.17 | 0.63× |
+| `threaded` | 程序预解码成 `fn` 指针，循环里间接调用 | 13.71 | 13.69 | 14.01 | **13.71** | 1.14 | 0.64× |
+| `dyn` | 每条指令一个 `&dyn Trait` | 14.64 | 14.74 | 15.43 | **14.74** | 1.23 | 0.60× |
+| `thin` | 每条指令一个单字长 `Thin` 句柄 | 14.76 | 14.71 | 14.68 | **14.71** | 1.23 | 0.60× |
+| `typelist` | ① `TypeList::dispatch`：展开成 `match`，虚表为常量 | 9.27 | 9.37 | 9.06 | **9.27** | 0.77 | 0.95× |
+| `super+match` | ③ 合并后的程序，用 `match` 跑 | 2.38 | 2.37 | 2.54 | **2.38** | 0.20 | 3.71× |
+| `super+jump` | ③ 合并后的程序，用 `JumpTable` 跑 | 2.95 | 2.94 | 2.85 | **2.94** | 0.24 | 3.00× |
+| `super+typelist` | ③ 合并后的程序，用 `TypeList::dispatch` 跑 | 3.47 | 3.32 | 3.52 | **3.47** | 0.29 | 2.54× |
+| `tail` | ② 处理函数之间 `become` 尾调用 | 10.49 | 10.42 | 10.20 | **10.42** | 0.87 | 0.85× |
+| `super+tail` | ② + ③ | 2.29 | 2.22 | 2.13 | **2.22** | 0.18 | 3.98× |
 
 结论：
 
-- **凡是间接调用，代价都差不多**（`jump`、`threaded`、`dyn`、`thin`：13.3 – 14.6 ms，每条约 1.1 – 1.2 ns）：贵在调用本身（保存寄存器、调用、返回，以及分支预测器只能从一个位置看到的跳转），而不在于怎么找到目标。手写虚表和 `&dyn` 一样快，并不更快。
-- **① `TypeList::dispatch`** 与 `match` 只差约 8 %（9.0 对 8.3 ms），因为每个分支调用的是**常量**函数指针，优化器会把它变成直接调用并内联。它需要 `#[inline(always)]`：换成普通 `#[inline]` 实测是 9.4 ms。
-- **② 尾调用**去掉了中心循环：10.4 ms，比 `jump` 快 1.36×，仍不及 `match`（经过表跳转，处理函数之间无法互相内联）。
+- **凡是间接调用，代价都差不多**（`jump`、`threaded`、`dyn`、`thin`：13.7 – 14.7 ms，每条约 1.1 – 1.2 ns）：贵在调用本身（保存寄存器、调用、返回，以及分支预测器只能从一个位置看到的跳转），而不在于怎么找到目标。手写虚表和 `&dyn` 一样快，并不更快。
+- **① `TypeList::dispatch`** 与 `match` 只差约 6 %（9.3 对 8.8 ms），因为每个分支调用的是**常量**函数指针，优化器会把它变成直接调用并内联。它需要 `#[inline(always)]`：换成普通 `#[inline]` 实测慢约 13 %。
+- **② 尾调用**去掉了中心循环：10.4 ms，比 `jump` 快 1.35×，仍不及 `match`（经过表跳转，处理函数之间无法互相内联）。
 - **③ 超级指令**减少分派次数：`Push k; Dup; Mul; Add` → `PushSqAdd k`，`Push 3; Drop` → `PushDrop`，每轮 6 条变 2 条（10 轮从 62 条变 22 条）。这是有意挑的有利程序；实际收益大致等于省掉的分派比例。
 - **② + ③** 最快（2.2 ms）：分派更少，每次都直接跳到下一个处理函数。
 
 ### 2. 异构对象（`tests/objects.rs`）
 
 4 种形状（`Square`、`Circle`、`Rect`、`Tri`），每种 1 000 000 个，共 **4 000 000 个对象**，用固定种子的 xorshift
-打乱，求面积和。每个对象的工作只有一两次乘法，所以成本同样在调用，以及乱序时分支预测失败。
+打乱，求面积和。`Shape` 是带 `#[batch] fn area` 的 `#[vtable]` trait。每个对象的工作只有一两次乘法，所以成本同样在调用，以及乱序时分支预测失败。
 
 ```sh
 cargo test --release --test objects -- --ignored --nocapture
@@ -212,27 +321,29 @@ cargo test --release --test objects -- --ignored --nocapture
 
 | 方式 | 测的是什么 | 第 1 轮 | 第 2 轮 | 第 3 轮 | 中位数 | ns / 个 | 速度 / `obj` |
 |---|---|--:|--:|--:|--:|--:|--:|
-| `enum` | 乱序 `Vec<enum>`，逐个 `match` | 14.55 | 14.56 | 14.76 | **14.56** | 3.64 | 1.49× |
-| `dyn` | 乱序 `Vec<&dyn Shape>` | 18.59 | 18.71 | 18.66 | **18.66** | 4.66 | 1.16× |
-| `obj` | 乱序 `Vec<Obj>` | 21.68 | 21.27 | 21.86 | **21.68** | 5.42 | 1.00× |
-| `obj sorted` | ④ 按 `type_key` 排序的 `Vec<Obj>` | 6.18 | 6.52 | 7.00 | **6.52** | 1.63 | 3.33× |
-| `buckets` | ④ 每种类型一个 `Vec<T>`，各跑一个单态循环 | 2.12 | 2.19 | 2.12 | **2.12** | 0.53 | 10.21× |
+| `enum` | 乱序 `Vec<enum>`，逐个 `match` | 14.53 | 15.00 | 15.03 | **15.00** | 3.75 | 1.25× |
+| `dyn` | 乱序 `Vec<&dyn Shape>` | 18.67 | 19.20 | 18.51 | **18.67** | 4.67 | 1.00× |
+| `obj` | 乱序 `Vec<Obj>`，泛型 `sum` 经 `impl Shape for Obj` 调用 | 18.52 | 18.73 | 19.31 | **18.73** | 4.68 | 1.00× |
+| `obj sorted` | ④ 同上，按 `type_key` 排序 | 5.34 | 5.70 | 5.27 | **5.34** | 1.33 | 3.51× |
+| `buckets` | ④ 手写：每种类型一个 `Vec<T>`，各跑单态循环 | 2.13 | 2.13 | 2.13 | **2.13** | 0.53 | 8.79× |
+| `Buckets batch` | ④ 库的 `Buckets` + 生成的 `ShapeBatch::area` 写入缓冲区，再求和 | 2.72 | 2.69 | 2.82 | **2.72** | 0.68 | 6.89× |
+| `Buckets slices` | ④ 库的 `Buckets::slice::<T>()` 逐类型交给泛型 `sum` | 2.13 | 2.13 | 2.13 | **2.13** | 0.53 | 8.78× |
 
 结论：
 
-- **乱序时间接跳转约 3/4 预测失败**（4 个目标等概率）：`dyn` / `Obj` 每个对象 4.7 – 5.4 ns。`enum` + `match` 快一些（3.6 ns），但同样要付不可预测分支的代价。
-- **④ 按 `type_key` 排序**（`sort_by_key(|o| o.type_key())`，在计时之外做一次）调用不变，但变成 4 段同一目标的长串：分支能预测，快 3.3×。同一类型内部对象仍是打乱的内存顺序，所以收益来自预测，不是局部性。
-- **④ 按类型分桶**彻底去掉间接调用：每个 `Vec<T>` 用单态循环求和，编译器能内联并向量化，比乱序 `Obj` 快 10×。
-- 这里乱序的 `Obj` 比乱序的 `&dyn` 慢约 16 %，原因尚未调查。
+- **乱序时间接跳转约 3/4 预测失败**（4 个目标等概率）：`dyn` 和 `Obj` 都是每个对象约 4.7 ns（泛型代码经生成的 `impl Shape for Obj` 调用，与 `&dyn` 代价相同）。`enum` + `match` 快一些（3.75 ns），但同样要付不可预测分支的代价。
+- **④ 按 `type_key` 排序**（在计时之外做一次）调用不变，但变成 4 段同一目标的长串：分支能预测，快 3.5×。同一类型内部对象仍是打乱的内存顺序，所以收益来自预测，不是局部性。
+- **④ 按类型存放**彻底去掉间接调用：每种类型的值用单态循环求和，编译器能内联并向量化，约快 8.8×。库的 `Buckets` 把按类型取出的切片交给泛型代码时，与手写版本完全相同（2.13 ms）；生成的批量调用 `ShapeBatch::area` 略慢（2.72 ms），因为它先把每个值的结果写进缓冲区，再第二遍求和。
 
 ### 怎么选
 
 | 情形 | 用法 |
 |---|---|
+| 围绕一个 trait 的逻辑，有的地方知道类型、有的地方不知道 | `#[vtable]` + 泛型函数：知道类型处单态化，不知道处用 `Obj` |
+| 少数几种类型的大量对象 | `Buckets`：按类型取切片交给泛型代码，或用 `#[batch]` 方法；必须混放时按 `type_key` 排序 `Obj` |
 | 类型集合小而封闭，热循环 | `TypeList::dispatch`（或直接 `match`） |
 | 操作码流，可用 nightly | 经 `JumpTable` 尾调用，再加超级指令 |
 | 开放集合 / 插件，需要表 | `JumpTable` / `FnTable`；成本 ≈ `&dyn` |
-| 少数几种类型的大量对象 | 按 `type_key` 排序，更好的是每种类型一个 `Vec<T>` |
 
 ## 校验
 

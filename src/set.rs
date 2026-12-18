@@ -59,7 +59,110 @@
 /// Fields may be higher-ranked (`for<'a> fn(&mut Cx<'a>) -> Out<'a>`). A generic function
 /// coerces to one only when its lifetime is late-bound (not named in a `where` bound): write
 /// `fn f<T: for<'b> Tr<'b>>(cx: &mut Cx<'_>)`, not `fn f<'a, T: Tr<'a>>(..)`.
-pub trait FnSet: Copy + 'static {}
+pub trait FnSet: Copy + 'static {
+    /// Which types this set admits, for threads: [`Threads<SEND, SYNC>`](Threads). A handle
+    /// built on the set ([`Obj`](crate::Obj), [`Buckets`](crate::Buckets), ...) only accepts
+    /// types that are `Send` (when `SEND`) and `Sync` (when `SYNC`), and in return may cross
+    /// threads as the equivalent reference would. [`Local`] admits every type.
+    type Threads: Threading;
+}
+
+/// The thread constraint of an [`FnSet`]: every type it admits is `Send` when `SEND`, `Sync`
+/// when `SYNC`.
+///
+/// | handle | `Send` when | `Sync` when |
+/// |---|---|---|
+/// | [`Obj`](crate::Obj), [`Thin`](crate::Thin), [`Bucket`](crate::Bucket) (like `&T`) | `SYNC` | `SYNC` |
+/// | [`ObjMut`](crate::ObjMut), [`ThinMut`](crate::ThinMut), [`BucketMut`](crate::BucketMut) (like `&mut T`) | `SEND` | `SYNC` |
+/// | [`Buckets`](crate::Buckets) (owns `T`s) | `SEND` | `SYNC` |
+///
+/// The check is made where a value enters a handle (`Obj::new`, `Buckets::push`, ...), so it
+/// holds whatever `FnSetOf` impls exist. `#[derive(FnSet)]` reads the constraint off
+/// `#[fnset(..)]` (`Send` / `Sync` among the bounds), `#[vtable]` off the trait's supertraits.
+///
+/// A thread-safe set's handles cross threads:
+///
+/// ```
+/// use functable::{vtable, Obj};
+///
+/// #[vtable]
+/// trait Probe: Send + Sync { fn value(&self) -> u32; }
+/// impl Probe for u32 { fn value(&self) -> u32 { *self } }
+///
+/// let (a, b) = (1u32, 2u32);
+/// let objs: [Obj<'_, ProbeVtable>; 2] = [Obj::new(&a), Obj::new(&b)];
+/// let sum: u32 = std::thread::scope(|s| {
+///     let hs = objs.map(|o| s.spawn(move || o.value()));
+///     hs.into_iter().map(|h| h.join().unwrap()).sum()
+/// });
+/// assert_eq!(sum, 3);
+/// ```
+///
+/// A local set's do not:
+///
+/// ```compile_fail,E0271
+/// use functable::{vtable, Obj};
+///
+/// #[vtable]
+/// trait Probe { fn value(&self) -> u32; }
+/// impl Probe for u32 { fn value(&self) -> u32 { *self } }
+///
+/// let a = 1u32;
+/// let o: Obj<'_, ProbeVtable> = Obj::new(&a);
+/// std::thread::scope(|s| { s.spawn(move || o.value()); }); // `Obj<ProbeVtable>` is not `Send`
+/// ```
+///
+/// And a thread-safe set refuses a type that is not `Sync`, even through a hand-written
+/// `FnSetOf` impl:
+///
+/// ```compile_fail,E0277
+/// use core::cell::Cell;
+/// use functable::{FnSet, FnSetOf, Obj, This};
+///
+/// trait Probe { fn value(&self) -> u32; }
+/// impl Probe for Cell<u32> { fn value(&self) -> u32 { self.get() } }
+///
+/// #[derive(Clone, Copy, FnSet)]
+/// #[fnset(Probe + Send + Sync)]
+/// struct ProbeFns { value: fn(This<'_>) -> u32 }
+/// impl FnSetOf<Cell<u32>> for ProbeFns {
+///     const VTABLE: &'static Self = &ProbeFns { value: |_| 0 };
+/// }
+///
+/// let c = Cell::new(1);
+/// let o: Obj<'_, ProbeFns> = Obj::new(&c); // `Cell<u32>: Sync` is not satisfied
+/// ```
+pub struct Threads<const SEND: bool, const SYNC: bool>;
+
+/// Admits every type; handles stay on their thread.
+pub type Local = Threads<false, false>;
+
+/// Admits only `Send + Sync` types; handles cross threads like the references they stand for.
+pub type Shared = Threads<true, true>;
+
+mod sealed {
+    pub trait Sealed {}
+    pub trait SealedFor<M> {}
+}
+
+/// Implemented by every [`Threads<SEND, SYNC>`](Threads); sealed.
+pub trait Threading: sealed::Sealed {}
+
+impl<const SEND: bool, const SYNC: bool> sealed::Sealed for Threads<SEND, SYNC> {}
+impl<const SEND: bool, const SYNC: bool> Threading for Threads<SEND, SYNC> {}
+
+/// `T` meets the thread constraint `M` (`T: Send` if `M` demands it, `T: Sync` likewise). Implemented
+/// for every type that does; sealed.
+pub trait Admits<M>: sealed::SealedFor<M> {}
+
+impl<T: ?Sized> sealed::SealedFor<Threads<false, false>> for T {}
+impl<T: ?Sized> Admits<Threads<false, false>> for T {}
+impl<T: ?Sized + Send> sealed::SealedFor<Threads<true, false>> for T {}
+impl<T: ?Sized + Send> Admits<Threads<true, false>> for T {}
+impl<T: ?Sized + Sync> sealed::SealedFor<Threads<false, true>> for T {}
+impl<T: ?Sized + Sync> Admits<Threads<false, true>> for T {}
+impl<T: ?Sized + Send + Sync> sealed::SealedFor<Threads<true, true>> for T {}
+impl<T: ?Sized + Send + Sync> Admits<Threads<true, true>> for T {}
 
 /// Fills an [`FnSet`] for the type `T`, at compile time.
 ///
@@ -75,7 +178,7 @@ pub trait FnSet: Copy + 'static {}
 ///
 /// #[derive(Clone, Copy)]
 /// struct ShapeFns { area: fn(f64) -> f64, sides: fn() -> u32 }
-/// impl FnSet for ShapeFns {}
+/// impl FnSet for ShapeFns { type Threads = functable::Local; }
 /// impl<T: Shape> FnSetOf<T> for ShapeFns {
 ///     const VTABLE: &'static Self = &ShapeFns { area: T::area, sides: || T::SIDES };
 /// }
@@ -128,7 +231,9 @@ mod tests {
         sides: fn() -> u32,
     }
 
-    impl FnSet for ShapeFns {}
+    impl FnSet for ShapeFns {
+        type Threads = super::Local;
+    }
 
     impl<T: Shape> FnSetOf<T> for ShapeFns {
         const VTABLE: &'static Self = &ShapeFns {
@@ -155,7 +260,9 @@ mod tests {
         name: for<'a> fn(&Cx<'a>) -> &'a str,
     }
 
-    impl FnSet for NamedFns {}
+    impl FnSet for NamedFns {
+        type Threads = super::Local;
+    }
 
     /// Late-bound `'a`: the bound names `'b`, not the argument's lifetime.
     fn name_of<'a, T: for<'b> Named<'b>>(cx: &Cx<'a>) -> &'a str {

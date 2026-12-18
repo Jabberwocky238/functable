@@ -40,7 +40,7 @@ jobs:
         with:
           components: miri
       - run: cargo test --workspace --features nightly
-      - run: cargo miri test --lib --test derive
+      - run: cargo miri test --lib --test derive --test vtable
 
   publish:
     needs: [test, test-nightly]

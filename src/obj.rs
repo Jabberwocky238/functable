@@ -3,7 +3,7 @@
 use core::marker::PhantomData;
 use core::ptr::NonNull;
 
-use crate::{FnSet, FnSetOf, This, ThisMut};
+use crate::{Admits, FnSet, FnSetOf, This, ThisMut, Threads};
 
 /// `(data, &vtable)`: a shared borrow of some `T`, with `T`'s [`FnSet`] `V`.
 ///
@@ -21,6 +21,7 @@ impl<'a, V: FnSet> Obj<'a, V> {
     pub fn new<T>(value: &'a T) -> Self
     where
         V: FnSetOf<T>,
+        T: Admits<V::Threads>,
     {
         Self {
             this: This::new(value),
@@ -66,6 +67,12 @@ impl<'a, V: FnSet> Obj<'a, V> {
     }
 }
 
+// SAFETY: `Obj` stands for `&T`, and every `T` it was built from is `Sync` (checked by
+// `Admits` in `new`); `&T` is `Send` and `Sync` exactly then.
+unsafe impl<V: FnSet<Threads = Threads<SEND, true>>, const SEND: bool> Send for Obj<'_, V> {}
+// SAFETY: as above.
+unsafe impl<V: FnSet<Threads = Threads<SEND, true>>, const SEND: bool> Sync for Obj<'_, V> {}
+
 /// `(data, &vtable)` over an exclusive borrow; see [`Obj`].
 pub struct ObjMut<'a, V: FnSet> {
     ptr: NonNull<()>,
@@ -78,10 +85,23 @@ impl<'a, V: FnSet> ObjMut<'a, V> {
     pub fn new<T>(value: &'a mut T) -> Self
     where
         V: FnSetOf<T>,
+        T: Admits<V::Threads>,
     {
         Self {
             ptr: NonNull::from(value).cast(),
             vtable: <V as FnSetOf<T>>::VTABLE,
+            _borrow: PhantomData,
+        }
+    }
+
+    /// Pairs an exclusively borrowed value with a vtable.
+    ///
+    /// # Safety
+    /// `ptr` must point to a value exclusively borrowed for `'a`, of the type `vtable` is for.
+    pub unsafe fn from_parts(ptr: NonNull<()>, vtable: &'a V) -> Self {
+        Self {
+            ptr,
+            vtable,
             _borrow: PhantomData,
         }
     }
@@ -108,6 +128,11 @@ impl<'a, V: FnSet> ObjMut<'a, V> {
         }
     }
 }
+
+// SAFETY: `ObjMut` stands for `&mut T`, which is `Send` when `T: Send`, checked in `new`.
+unsafe impl<V: FnSet<Threads = Threads<true, SYNC>>, const SYNC: bool> Send for ObjMut<'_, V> {}
+// SAFETY: `&mut T` is `Sync` when `T: Sync`, checked in `new`.
+unsafe impl<V: FnSet<Threads = Threads<SEND, true>>, const SEND: bool> Sync for ObjMut<'_, V> {}
 
 #[cfg(test)]
 mod tests {
@@ -146,7 +171,9 @@ mod tests {
         bump: fn(ThisMut<'_>, u32),
     }
 
-    impl FnSet for CounterFns {}
+    impl FnSet for CounterFns {
+        type Threads = crate::Local;
+    }
 
     impl<T: Counter> FnSetOf<T> for CounterFns {
         // SAFETY: only paired with a `T`.

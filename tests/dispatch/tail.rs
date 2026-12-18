@@ -10,7 +10,9 @@ type Step = fn(&mut Vm, &[(u8, i64)], usize);
 pub(super) struct TailFns {
     step: Step,
 }
-impl FnSet for TailFns {}
+impl FnSet for TailFns {
+    type Threads = functable::Local;
+}
 impl<T: Insn> FnSetOf<T> for TailFns {
     const VTABLE: &'static Self = &TailFns { step: step::<T> };
 }

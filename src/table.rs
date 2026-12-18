@@ -161,7 +161,9 @@ mod tests {
     struct ShapeFns {
         sides: fn() -> u32,
     }
-    impl FnSet for ShapeFns {}
+    impl FnSet for ShapeFns {
+        type Threads = crate::Local;
+    }
     impl<T: Shape> FnSetOf<T> for ShapeFns {
         const VTABLE: &'static Self = &ShapeFns { sides: || T::SIDES };
     }
