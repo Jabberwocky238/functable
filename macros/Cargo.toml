@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 description = "Derive macros for functable (use them through the functable crate)"
 license = "MIT"
+repository = "https://github.com/jabberwocky238/functable"
 
 [lib]
 proc-macro = true

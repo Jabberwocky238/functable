@@ -1,0 +1,78 @@
+# Publishes functable-macros, then functable, to crates.io when a tag `vX.Y.Z` is pushed.
+#
+# - The tag must equal the version of `functable` in Cargo.toml.
+# - `functable-macros` is published only when its version is not on crates.io yet, so it may
+#   keep an older version while only the main crate moves.
+# - A crate version already on crates.io is skipped, so a failed run can simply be re-run.
+# - Needs the repository secret CARGO_REGISTRY_TOKEN (crates.io API token, scope publish-update
+#   / publish-new).
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (stable)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo test --workspace
+      - run: cargo build --no-default-features
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  test-nightly:
+    name: test (nightly, miri)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - run: cargo test --workspace --features nightly
+      - run: cargo miri test --lib --test derive
+
+  publish:
+    needs: [test, test-nightly]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Tag matches the functable version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "functable") | .version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match functable $version"
+            exit 1
+          fi
+
+      - name: Publish functable-macros, then functable
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          published() {
+            curl -sf -A "functable-release (github.com/jabberwocky238/functable)" \
+              "https://crates.io/api/v1/crates/$1/$2" > /dev/null
+          }
+          for crate in functable-macros functable; do
+            version=$(cargo metadata --no-deps --format-version 1 \
+              | jq -r --arg c "$crate" '.packages[] | select(.name == $c) | .version')
+            if published "$crate" "$version"; then
+              echo "$crate $version is already on crates.io, skipping"
+            else
+              # `cargo publish` waits until the index has the crate, so the next one resolves it.
+              cargo publish -p "$crate"
+            fi
+          done
