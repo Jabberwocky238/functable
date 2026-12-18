@@ -115,7 +115,7 @@ assert_eq!((codecs[slot].encode)(1), 0xfe); // …then index by slot on the hot 
 assert!(codecs.get("zip").is_none());
 ```
 
-## `#[derive(Clone, Copy, FnSet)]`
+## `#[derive(FnSet)]`
 
 The derive (from the `functable-macros` sub-crate, re-exported as `functable::FnSet`) writes
 `impl FnSet` (derive `Clone` and `Copy` beside it) and, given `#[fnset(Bound)]`,
@@ -152,49 +152,111 @@ impl<T: Shape> FnSetOf<T> for ShapeFns {
 }
 ```
 
-## Making dispatch fast
+## Benchmarks
 
-Two benches, both with `--ignored --nocapture` in release, best of 7 on Apple silicon.
+### Environment
 
-**Interpreter** (`tests/dispatch.rs`, 12M instructions;
-`cargo test --release --features nightly --test dispatch -- --ignored --nocapture`):
-
-| way | time |
+| | |
 |---|---|
-| `match` (baseline) | 7.7 ms |
-| `JumpTable` lookup from a central loop | 13.3 ms |
-| `&dyn` / `Thin` / pre-decoded `fn` pointers | 12.8 – 14.0 ms |
-| ① `TypeList::dispatch` | 8.3 ms |
-| ② tail calls (`become`, nightly) | 9.9 ms |
-| ③ superinstructions + `match` | 2.3 ms |
-| ③ superinstructions + `JumpTable` | 2.8 ms |
-| ② + ③ | 2.1 ms |
+| machine | Apple M5 Max, 18 cores (6 performance + 12 efficiency), 128 GiB, macOS 26.6 |
+| toolchain | `rustc 1.102.0-nightly (064405c5f 2026-12-02)`, `aarch64-apple-darwin` |
+| build | `cargo test --release` (default release profile: `opt-level = 3`, no LTO, 16 codegen units) |
+| code | commit `d9b8d93` |
+| load | load average ≈ 11 during the runs (other jobs on the machine): treat ±1 ms as noise |
 
-1. **`TypeList::dispatch(i, |v| ..)`** unrolls the type list into a `match` whose arms see a
-   *constant* vtable, so the calls become direct and the handlers inline: `match` speed while
-   keeping "opcode = position in the list". Best for a small closed set.
-2. **Tail calls**: no central loop; each handler finishes by looking up the next one and
-   `become`s it (guaranteed tail call, nightly `explicit_tail_calls`). Every handler gets its
-   own indirect jump, which predicts better. The table is still a `JumpTable` built from a type
-   list; see `tests/dispatch/tail.rs`.
-3. **Superinstructions**: a peephole pass fuses frequent sequences (`Push k; Dup; Mul; Add` →
-   one op) so there are fewer dispatches. The gain scales with how much the program fuses: here
-   62 → 22 instructions per 10 iterations, a deliberately favourable case.
+### Method
 
-**Heterogeneous objects** (`tests/objects.rs`, 4M shapes of 4 types, shuffled, summed by area;
-`cargo test --release --test objects -- --ignored --nocapture`):
+- Each way runs its whole workload 7 times in a row; the **best** of the 7 is reported (the
+  least disturbed run). The whole bench was then run **3 times**; the tables list all three
+  and their **median**, in milliseconds.
+- The input goes through `std::hint::black_box`, so nothing is computed at compile time.
+- Every way must produce the same result (`25999976` / `143500000`), asserted by the test; the
+  small `*_agree` tests check the same at size 1 000 on every `cargo test`.
+- "speed vs" is median(baseline) / median(way): above 1× is faster than the baseline.
 
-| way | time |
+### 1. Interpreter (`tests/dispatch.rs`)
+
+A stack machine with 6 instructions (`Push`, `Add`, `Mul`, `Dup`, `Drop`, `Halt`). The program is
+`Push 1`, then 2 000 000 times `Push k; Dup; Mul; Add; Push 3; Drop` (k = i mod 7), then `Halt`:
+**12 000 002 instructions**. The handlers are tiny (a push or pop on a `Vec<i64>`), so the time is
+dominated by dispatch: the worst case for indirect calls and the best case for inlining.
+"ns / item" divides by the 12 000 002 original instructions, also for the fused programs (it is
+the cost per unit of work, not per executed op).
+
+```sh
+cargo test --release --features nightly --test dispatch -- --ignored --nocapture
+```
+
+| way | what it measures | run 1 | run 2 | run 3 | median | ns / item | speed vs `match` |
+|---|---|--:|--:|--:|--:|--:|--:|
+| `match` | Rust `match` on the opcode, handlers inlined | 8.05 | 8.32 | 9.95 | **8.32** | 0.69 | 1.00× |
+| `jump` | `JumpTable::byte` lookup + indirect call from a central loop | 14.33 | 13.76 | 14.08 | **14.08** | 1.17 | 0.59× |
+| `threaded` | program pre-decoded to `fn` pointers, indirect call from a loop | 13.80 | 13.19 | 13.25 | **13.25** | 1.10 | 0.63× |
+| `dyn` | `&dyn Trait` per instruction | 14.57 | 14.48 | 14.75 | **14.57** | 1.21 | 0.57× |
+| `thin` | one-word `Thin` handle per instruction | 14.35 | 14.58 | 13.85 | **14.35** | 1.20 | 0.58× |
+| `typelist` | ① `TypeList::dispatch`: unrolled `match`, constant vtables | 9.00 | 9.00 | 8.12 | **9.00** | 0.75 | 0.92× |
+| `super+match` | ③ fused program, run by `match` | 2.37 | 2.44 | 2.44 | **2.44** | 0.20 | 3.41× |
+| `super+jump` | ③ fused program, run by `JumpTable` | 2.86 | 2.83 | 2.84 | **2.84** | 0.24 | 2.93× |
+| `super+typelist` | ③ fused program, run by `TypeList::dispatch` | 3.31 | 3.08 | 3.52 | **3.31** | 0.28 | 2.51× |
+| `tail` | ② `become` tail call from handler to handler | 10.36 | 10.39 | 10.03 | **10.36** | 0.86 | 0.80× |
+| `super+tail` | ② + ③ | 2.20 | 2.20 | 2.13 | **2.20** | 0.18 | 3.79× |
+
+What the numbers say:
+
+- **Every indirect-call way costs about the same** (`jump`, `threaded`, `dyn`, `thin`: 13.3 – 14.6 ms,
+  ≈ 1.1 – 1.2 ns per instruction): the price is the call itself (spill, call, return, and a
+  branch the predictor sees from one site), not how the target is found. A hand-written vtable
+  is as fast as `&dyn`, not faster.
+- **① `TypeList::dispatch`** gets within ~8 % of `match` (9.0 vs 8.3 ms) because each arm calls a
+  *constant* function pointer, which the optimiser turns into a direct, inlined call. It needs
+  `#[inline(always)]`: with plain `#[inline]` it measured 9.4 ms.
+- **② tail calls** remove the central loop: 10.4 ms, 1.36× faster than `jump`, still behind
+  `match` (the handlers cannot be inlined into each other through a table).
+- **③ superinstructions** reduce the number of dispatches: `Push k; Dup; Mul; Add` → `PushSqAdd k`
+  and `Push 3; Drop` → `PushDrop`, so each 6-op iteration becomes 2 ops (62 → 22 for 10
+  iterations). This is a deliberately favourable program; the gain in practice is roughly the
+  fraction of dispatches removed.
+- **② + ③** is the fastest (2.2 ms): fewer dispatches, each a direct jump to the next handler.
+
+### 2. Heterogeneous objects (`tests/objects.rs`)
+
+Four shape types (`Square`, `Circle`, `Rect`, `Tri`), 1 000 000 of each, **4 000 000 objects**,
+shuffled with a fixed-seed xorshift; the bench sums their areas. Here the work per item is a
+multiply or two, so the cost is again the call and, when shuffled, the mispredicted branch.
+
+```sh
+cargo test --release --test objects -- --ignored --nocapture
+```
+
+| way | what it measures | run 1 | run 2 | run 3 | median | ns / item | speed vs `obj` |
+|---|---|--:|--:|--:|--:|--:|--:|
+| `enum` | `Vec<enum>` shuffled, `match` per item | 14.55 | 14.56 | 14.76 | **14.56** | 3.64 | 1.49× |
+| `dyn` | `Vec<&dyn Shape>` shuffled | 18.59 | 18.71 | 18.66 | **18.66** | 4.66 | 1.16× |
+| `obj` | `Vec<Obj>` shuffled | 21.68 | 21.27 | 21.86 | **21.68** | 5.42 | 1.00× |
+| `obj sorted` | ④ `Vec<Obj>` sorted by `type_key` | 6.18 | 6.52 | 7.00 | **6.52** | 1.63 | 3.33× |
+| `buckets` | ④ one `Vec<T>` per type, a monomorphic loop each | 2.12 | 2.19 | 2.12 | **2.12** | 0.53 | 10.21× |
+
+What the numbers say:
+
+- **Shuffled, the indirect branch mispredicts** about 3 times in 4 (four equally likely
+  targets): 4.7 – 5.4 ns per object for `dyn` / `Obj`. `enum` + `match` is faster (3.6 ns)
+  but still pays the unpredictable branch.
+- **④ sorting by `type_key`** (`sort_by_key(|o| o.type_key())`, done once outside the timed
+  loop) leaves the same calls but in four long runs of one target: the branch predicts,
+  3.3× faster. Within one type the objects stay in shuffled memory order, so the gain is from
+  prediction, not locality.
+- **④ per-type buckets** remove the indirect call altogether: each `Vec<T>` is summed by a
+  monomorphic loop the compiler inlines and vectorises, 10× faster than shuffled `Obj`.
+- Shuffled `Obj` is ~16 % slower than shuffled `&dyn` here; not investigated yet.
+
+### Choosing
+
+| situation | use |
 |---|---|
-| `enum` + `match` | 14.4 ms |
-| `&dyn`, shuffled | 19.0 ms |
-| `Obj`, shuffled | 21.7 ms |
-| ④ `Obj` sorted by `Obj::type_key` | 6.9 ms |
-| ④ one `Vec<T>` per type, a loop each | 2.2 ms |
-
-4. **Group by type**: sorting by `type_key` turns a random indirect branch into long runs of one
-   target, which predicts (3.2×); storing each type in its own `Vec<T>` removes the indirect call
-   altogether and lets each loop inline and vectorise (10×).
+| small closed set of types, hot loop | `TypeList::dispatch` (or a plain `match`) |
+| opcode stream, nightly available | tail calls through a `JumpTable`, plus superinstructions |
+| open set / plugins, needs a table | `JumpTable` / `FnTable`; cost ≈ `&dyn` |
+| many objects of a few types | sort by `type_key`, or better keep one `Vec<T>` per type |
 
 ## Checks
 
