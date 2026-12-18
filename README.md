@@ -334,6 +334,126 @@ impl<T: Shape> FnSetOf<T> for ShapeFns {
 }
 ```
 
+## How it gets fast: what the optimiser is made to do
+
+Dispatch costs come from three things: a **call the compiler cannot see through** (no inlining,
+arguments spilled, a call and a return), a **branch the CPU cannot predict** (≈ 5 – 6 ns on this
+machine when an indirect target changes at random), and **memory** (allocations, buffers written
+and read back). Each piece of the crate removes one of them; where it cannot, the tables below
+say so.
+
+### 1. Constant vtables become direct calls, then inlined code
+
+`<V as FnSetOf<T>>::OF` is a `const`: the vtable for `T` is known at compile time. When code
+reads a function pointer out of a **constant**, LLVM folds the load and the indirect call
+becomes a direct call to `T`'s function, which it can then inline like any call:
+
+```text
+(<InsnFns as FnSetOf<Add>>::OF.exec)(vm, arg)   // load from a constant
+  → call Add::exec(vm, arg)                     // folded to a direct call
+  → the body of Add::exec, here                 // inlined, optimised with its caller
+```
+
+This only works where the vtable is a constant at the call site: in generic code
+(`fn total<S: Shape>(..)`, monomorphised per type), in a `switch!` arm, in a batch function
+(one per type). A vtable **read at run time** (`Obj`, `Thin`, `JumpTable::byte(op)`) is a real
+indirect call: not inlined, ≈ the cost of `&dyn`. Fast paths are therefore built so that the
+choice of type happens **once** (per type, per arm) and the per-item code sees constants.
+
+### 2. `switch!`: the `match` written out, not discovered
+
+A run-time index still has to pick a type. `switch!(op, V, [T0, T1, …], D, |v| body)` expands to
+
+```text
+match op {
+    0 => { let v = <V as FnSetOf<T0>>::OF; body }
+    1 => { let v = <V as FnSetOf<T1>>::OF; body }
+    …
+    _ => { let v = <V as FnSetOf<D>>::OF; body }
+}
+```
+
+so each arm calls a constant (point 1) and the handlers are inlined into the arms: exactly the
+code of a hand-written `match` on the opcode. What LLVM then does with the `match`:
+
+| arms | what LLVM emits (AArch64, this toolchain) | cost |
+|---|---|---|
+| few (8 in `tests/dispatch.rs`) | a compare tree (binary search on the opcode) | a few compares; predicted if the opcode pattern is |
+| many (100 in `tests/big.rs`) | a jump table: `adr; ldrsw; br` | one indirect branch, no call; handlers still inlined |
+
+A jump table cannot be forced from Rust, and forcing it with
+`-C llvm-args=-min-jump-table-entries=4` changed nothing measurable at 8 arms: both shapes are
+one hard-to-predict branch per dispatch. What matters is that the handlers are **inlined**.
+
+Two details the macro takes care of, both measured:
+
+- The arms are **written out**. The previous `TypeList::dispatch` reached the same `match` by
+  recursion (`if i == 0 { … } else { Tail::dispatch(i - 1, …) }`) and needed
+  `#[inline(always)]` at every level (plain `#[inline]`: 13 % slower); even then the compare
+  chain came out laid worse, 46 % slower than `match` on the fused program.
+- A listed type that is also the default gets **only the `_` arm**. Two arms with identical
+  bodies (`5 => Halt` and `_ => Halt`) made LLVM lay out the compares worse: 3.6 ms vs 2.4 ms.
+
+### 3. When `switch!` is faster than a table of `fn` pointers, and when it is not
+
+| opcode stream | `switch!` / `match` | `JumpTable` (indirect call) | why |
+|---|---|---|---|
+| predictable (cyclic, `tests/big.rs`) | **0.58 ns / op** | 1.27 ns / op | both branches predict; `switch!` inlines the handler, the table pays call + return + spills |
+| random over 100 targets | 6.2 ns / op | **5.8 ns / op** | both mispredict almost every time; the misprediction (≈ 5 ns) dominates and inlining saves little |
+
+So: a closed set in a hot loop → `switch!`; the set built at run time, or tail calls → `JumpTable`.
+Nothing makes a random indirect branch cheap; reduce the number of dispatches instead (points 4
+and 5).
+
+### 4. Fewer dispatches: superinstructions and tail calls
+
+- **Superinstructions** (a peephole pass in `tests/dispatch.rs`): `Push k; Dup; Mul; Add` →
+  `PushSqAdd k`, `Push 3; Drop` → `PushDrop`. 3.6 – 4× fewer dispatches gives 3.7 – 4× less
+  time: the gain is the fraction of dispatches removed.
+- **Tail calls** (`become`, nightly): every handler ends with its own indirect jump to the next
+  one, through the `JumpTable`. There is no central loop, and each jump site has its own
+  history in the branch predictor (the "threaded code" effect), so transitions such as
+  "`PushSqAdd` is followed by `PushDrop`" are learnt. Fastest way in the interpreter bench
+  (2.20 ms vs 2.39 for `switch!`).
+
+### 5. No dispatch per item: store by type
+
+`Buckets` keeps each type's values in their own array. A `#[batch]` method is one indirect call
+**per type**; inside, the loop is monomorphic, so `T::area` is inlined and the loop can be
+unrolled and vectorised. 4 000 000 shapes: 14.8 ms for `match` per shuffled `enum`, 1.6 – 2.2 ms
+by type.
+
+- Results with a value come back **128 at a time** from a buffer on the stack
+  (`ThisSlice::map_chunks`), handed to the caller's closure: the buffer stays in L1, the closure
+  (behind `dyn`) is called once per chunk, not per value. Summing a chunk at a time also lets
+  the compiler keep several partial sums: 1.63 ms, faster than the hand-written per-type loop
+  (2.13 ms). Writing one result per value into an output slice, then summing it, was 2.72 ms
+  (8 MB written and read back).
+- Filling: `extend` looks the type's group up **once**, then it is a `Vec` extend (1.0 ms for 1M
+  values, same as a plain `Vec`). One value at a time needs a `TypeId` lookup each (≈ 1.4 ns at
+  the fourth group, 2.4 ms in all); without a global table it cannot be O(1), so that path was
+  removed.
+
+### 6. Allocations: `Split`
+
+`Split` stores closures of any types without one `Box<dyn FnOnce>` each: the first 512 bytes go
+into an array inside `Split` (on the stack), each entry is `(pointer, one fn pointer that runs
+or drops the closure)`, and that entry `Vec` is the very one handed to the executor (offsets
+turned into addresses in place). A split of 8 tasks allocates once instead of 3 – 9 times:
+3.6 ns per task instead of 14.
+
+### Pitfalls met on the way
+
+- **Loop-index operands**: a handler computing `x * (2K + 1)` with `x` = the loop index let LLVM
+  strength-reduce it into one induction variable per arm; with 100 arms they spilled to the
+  stack (257 loads, 177 stores in the loop) and `match` ran 3 – 9× slower than the table.
+  Interpreter operands come from memory; the bench reads them from memory.
+- **`#[inline]` is a hint**: generic code across crates is inlined because it is monomorphised
+  in the caller's crate; a recursion through traits needs `#[inline(always)]` at every level.
+  Writing the code out (a macro) is more reliable than asking for inlining.
+- **Measure the hot function, not the total**: under machine load the noise was ±5 %; every
+  number above is the best of 7 runs, median of 3 rounds.
+
 ## Benchmarks
 
 Only the fast ways are kept, each against a plain `match` / hand-written baseline; slower ones
