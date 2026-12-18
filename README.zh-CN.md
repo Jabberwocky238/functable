@@ -499,6 +499,64 @@ cargo test --release --test objects -- --ignored --nocapture
 
 `Split` 以前每个任务一个 `Box<dyn FnOnce>`，分别是 14.2 / 12.8 / 10.2 / 11.0 ns。
 
+### 5. 三个平台：x86_64、aarch64、riscv64
+
+同一份代码（functable 0.3.0）、同样的基准，分别为各目标构建。计时需要真机：x86_64 和 aarch64 实测了速度；riscv64 只做了构建并在 qemu 下运行（全部测试通过；qemu 的计时不代表硬件）。
+
+| | x86_64 | aarch64 | riscv64 |
+|---|---|---|---|
+| 机器 | Intel Core i5-14600K，Linux（Arch），glibc；绑在一个性能核上（`taskset -c 2`），负载约 1 | Apple M5 Max，macOS 26.6，负载约 15 – 17 | 无真机：`qemu-riscv64`（用户态）只验证正确性 |
+| 目标 | `x86_64-unknown-linux-gnu`，交叉编译，链接该机器的 glibc | `aarch64-apple-darwin`（本机） | `riscv64gc-unknown-linux-musl`，静态链接 |
+| 测试 | 全部通过 | 全部通过 | 全部通过（含 `become` 尾调用） |
+
+3 轮中位数，每轮 7 次取最快，单位 ms（`Split` 为每个任务的 ns）：
+
+| 基准 | 方式 | x86_64 | aarch64 |
+|---|---|--:|--:|
+| 解释器（1200 万条） | `match` | 13.51 | 9.67 |
+| | `switch!` | 13.16 | 9.56 |
+| | `super+match` | 4.11 | 2.60 |
+| | `super+switch` | 4.12 | 2.39 |
+| | `super+tail`（nightly） | 4.70 | 2.20 |
+| 100 个函数，随机（1000 万条） | `match` | 65.94 | 62.85 |
+| | `switch!` | 68.26 | 61.87 |
+| | `JumpTable` | 60.46 | 58.14 |
+| 100 个函数，循环（1000 万条） | `match` | 13.37 | 5.39 |
+| | `switch!` | 13.46 | 5.82 |
+| | `JumpTable` | 13.00 | 12.65 |
+| 异构对象（400 万） | 逐个 `enum` | 20.49 | 14.81 |
+| | 手写分桶 | 2.58 | 2.13 |
+| | `Buckets` 批量 | 2.47 | 1.63 |
+| | `Buckets` 切片 | 2.57 | 2.16 |
+| 填充（100 万） | `Buckets::extend` | 0.65 | 1.11 |
+| | 每种类型一个 `Vec`，`push` | 1.39 | 约 1.0 |
+| `Split`，ns / 个 | 8 个任务 | 5.22 | 3.56 |
+| | 64 | 3.59 | 3.35 |
+| | 1 000 | 2.53 | 2.29 |
+| | 100 000 | 12.00 | 2.36 |
+
+LLVM 在各平台生成的代码（同样的基准用 `--emit=asm` 导出）：
+
+| | x86_64 | aarch64 | riscv64gc |
+|---|---|---|---|
+| `match` / `switch!`，8 个分支 | 跳转表（`jmpq *`、`.LJTI`） | 比较树 | 跳转表（`.LJTI`、`jr`） |
+| `match` / `switch!`，100 个分支 | 跳转表 | 跳转表（`br`） | 跳转表 |
+| `match` / `switch!` 里的处理函数 | 内联（无调用） | 内联 | 内联 |
+| `JumpTable` | `call *` | `blr` | `jalr` |
+| `#[batch]` 的面积循环 | SSE2 `mulpd`（2 × f64） | NEON `fmul v.2d`（2 × f64） | 标量 `fmul.d`；加 `-C target-feature=+v` 后是 RVV `vfmul.vv` |
+
+平台之间的差别：
+
+- **各平台上 `switch!` 都等于 `match`**：指令数相差一两条，时间在噪声以内；宏生成的就是手写的代码。
+- **x86_64 在 8 个分支时就建跳转表**，aarch64 用比较树；两种形状下解释器的速度都在噪声以内：一次间接跳转和几次比较的代价差不多。
+- **可预测的 100 目标指令流**：在 M5 上 `switch!` / `match` 比函数指针表快 2.2×（内联的功劳）；在 i5-14600K 上三者都是每条约 7 个周期。可能的原因是这颗核的间接分支预测器没能完全学会"同一个跳转点轮流跳 100 个目标"，三种方式付出同样的部分预测失败，内联的收益就看不出来了；那台机器上没有性能计数器可用，未能证实。
+- **尾调用**：在 aarch64 上最快，在 x86_64 上比 `super+switch` 慢 14 %。
+- **随机目标**：`JumpTable` 的循环代码最短，在两个平台上都领先几个百分点；占大头的是预测失败。
+- **内存分配取决于平台**：用 musl 的分配器（`x86_64-unknown-linux-musl`）时，1 000 个任务的 split 每个 14.8 ns，`extend` 2.4 ms；换成 glibc 后是 2.5 ns 和 0.65 ms。glibc 把超过 mmap 阈值的块直接交给内核，所以 100 000 个任务的 split（每轮约 3 MB 的条目和闭包）要付缺页的代价：每个 12 ns，macOS 上是 2.4 ns。
+- **riscv64gc 基线没有向量单元**：除非目标启用 `v`，批量循环是标量的。
+
+复现方法：`cargo test --release --features nightly --target <三元组> --no-run`，把测试二进制拷到目标机器，逐个用 `--ignored --nocapture --test-threads 1` 运行（CPU 有大小核时绑在一个核上）。
+
 ### 怎么选
 
 | 场景 | 用什么 |
@@ -509,7 +567,16 @@ cargo test --release --test objects -- --ignored --nocapture
 | 操作码流，可用 nightly | 超级指令 + 经 `JumpTable` 的尾调用 |
 | 开放集合 / 插件，表在运行时建 | `JumpTable` / `FnTable` |
 
+## `no_std`
+
+crate 是 `#![no_std]`。关闭默认特性后既不需要 `std` 也不需要 `alloc`：虚表、句柄、`switch!`、类型列表、`JumpTable`、`Execute` 都能用。`alloc` 特性（默认开启）再加上 `Buckets`、`FnTable`、`Executor` 和 `Split`。CI 在没有 `std` 的 `thumbv7em-none-eabihf` 上分别编译这两种配置。
+
+```toml
+functable = { version = "0.3", default-features = false }                      # 只用 core
+functable = { version = "0.3", default-features = false, features = ["alloc"] } # 加上 alloc
+```
+
 ## 校验
 
 `cargo test`（README 里的例子都是 doctest）、`cargo clippy --all-targets`（pedantic 零警告）、
-`cargo +nightly miri test`（unsafe 部分无 UB）。
+`cargo +nightly miri test`（unsafe 部分无 UB）。每次打发布标签时，CI 还会在 aarch64 Linux 上原生运行测试、在 riscv64 上用 qemu 运行测试，并在没有 `std` 的 `thumbv7em-none-eabihf` 上分别编译带与不带 `alloc` 的配置。

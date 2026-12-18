@@ -11,6 +11,8 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # run the tests by hand (no publishing: `publish` runs for tags only)
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -30,6 +32,33 @@ jobs:
       - run: cargo test --workspace
       - run: cargo build --no-default-features
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      # no_std: a target without std at all, with and without `alloc`
+      - run: rustup target add thumbv7em-none-eabihf
+      - run: cargo build --target thumbv7em-none-eabihf --no-default-features
+      - run: cargo build --target thumbv7em-none-eabihf --no-default-features --features alloc
+
+  test-aarch64:
+    name: test (aarch64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+
+  test-riscv64:
+    name: test (riscv64, qemu)
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: qemu-riscv64 -L /usr/riscv64-linux-gnu
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv64gc-unknown-linux-gnu
+      - run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
+      # doctests need a host-runnable rustdoc; lib and integration tests run under qemu
+      - run: cargo test --workspace --target riscv64gc-unknown-linux-gnu --lib --tests
 
   test-nightly:
     name: test (nightly, miri)
@@ -43,7 +72,8 @@ jobs:
       - run: cargo miri test --lib --test derive --test vtable --test split
 
   publish:
-    needs: [test, test-nightly]
+    needs: [test, test-aarch64, test-riscv64, test-nightly]
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
       contents: read

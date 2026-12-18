@@ -585,6 +585,80 @@ Spawning and running tiny tasks on the calling thread (the arena alone, no threa
 
 One `Box<dyn FnOnce>` per task, as `Split` used to store them, was 14.2 / 12.8 / 10.2 / 11.0 ns.
 
+### 5. Three platforms: x86_64, aarch64, riscv64
+
+Same code (functable 0.3.0), same benches, built for each target. Timing needs real hardware:
+x86_64 and aarch64 were timed, riscv64 was only built and run under qemu (all tests pass; qemu
+timings say nothing about hardware).
+
+| | x86_64 | aarch64 | riscv64 |
+|---|---|---|---|
+| machine | Intel Core i5-14600K, Linux (Arch), glibc; pinned to a P-core (`taskset -c 2`), load ≈ 1 | Apple M5 Max, macOS 26.6, load ≈ 15 – 17 | none: `qemu-riscv64` (user mode) for correctness only |
+| target | `x86_64-unknown-linux-gnu`, cross-built and linked against the machine's glibc | `aarch64-apple-darwin` (native) | `riscv64gc-unknown-linux-musl`, static |
+| tests | all pass | all pass | all pass (including `become` tail calls) |
+
+Medians of 3 rounds, best of 7 each, in ms (ns per task for `Split`):
+
+| bench | way | x86_64 | aarch64 |
+|---|---|--:|--:|
+| interpreter (12M ops) | `match` | 13.51 | 9.67 |
+| | `switch!` | 13.16 | 9.56 |
+| | `super+match` | 4.11 | 2.60 |
+| | `super+switch` | 4.12 | 2.39 |
+| | `super+tail` (nightly) | 4.70 | 2.20 |
+| 100 functions, random (10M ops) | `match` | 65.94 | 62.85 |
+| | `switch!` | 68.26 | 61.87 |
+| | `JumpTable` | 60.46 | 58.14 |
+| 100 functions, cyclic (10M ops) | `match` | 13.37 | 5.39 |
+| | `switch!` | 13.46 | 5.82 |
+| | `JumpTable` | 13.00 | 12.65 |
+| objects (4M) | `enum` per item | 20.49 | 14.81 |
+| | hand-written buckets | 2.58 | 2.13 |
+| | `Buckets` batch | 2.47 | 1.63 |
+| | `Buckets` slices | 2.57 | 2.16 |
+| filling (1M) | `Buckets::extend` | 0.65 | 1.11 |
+| | `Vec` per type, `push` | 1.39 | ≈ 1.0 |
+| `Split`, ns / task | 8 tasks | 5.22 | 3.56 |
+| | 64 | 3.59 | 3.35 |
+| | 1 000 | 2.53 | 2.29 |
+| | 100 000 | 12.00 | 2.36 |
+
+What LLVM emits on each (from `--emit=asm` of the same benches):
+
+| | x86_64 | aarch64 | riscv64gc |
+|---|---|---|---|
+| `match` / `switch!`, 8 arms | jump table (`jmpq *`, `.LJTI`) | compare tree | jump table (`.LJTI`, `jr`) |
+| `match` / `switch!`, 100 arms | jump table | jump table (`br`) | jump table |
+| handlers in `match` / `switch!` | inlined (no call) | inlined | inlined |
+| `JumpTable` | `call *` | `blr` | `jalr` |
+| `#[batch]` area loop | SSE2 `mulpd` (2 × f64) | NEON `fmul v.2d` (2 × f64) | scalar `fmul.d`; with `-C target-feature=+v`, RVV `vfmul.vv` |
+
+Where the platforms differ:
+
+- **`switch!` = `match` everywhere**: same instruction count within one or two, same time within
+  noise, on every target; the macro's code is the hand-written code.
+- **x86_64 builds a jump table already at 8 arms**, aarch64 a compare tree; the interpreter is
+  within noise either way: one indirect jump and a few compares cost about the same.
+- **Predictable 100-target stream**: on the M5, `switch!` / `match` are 2.2× faster than the
+  `fn` pointer table (inlining); on the i5-14600K all three take ≈ 7 cycles per op. The likely
+  cause is that this core's indirect predictor does not fully learn one jump site cycling
+  through 100 targets, so every way pays the same partial mispredictions and inlining no
+  longer shows; no performance counters were available on that machine to confirm.
+- **Tail calls**: fastest on aarch64, 14 % slower than `super+switch` on x86_64.
+- **Random targets**: the `JumpTable` loop is the shortest code and is a few % ahead on both;
+  the misprediction dominates.
+- **Allocation is the platform's**: with musl's allocator (`x86_64-unknown-linux-musl`) a split
+  of 1 000 tasks took 14.8 ns / task and `extend` 2.4 ms; with glibc 2.5 ns and 0.65 ms. glibc
+  hands blocks above its mmap threshold straight to the kernel, so the 100 000-task split
+  (≈ 3 MB of entries and closures per round) pays page faults: 12 ns / task, against 2.4 on
+  macOS.
+- **riscv64gc has no vector unit in its baseline**: the batch loop is scalar unless the target
+  enables `v`.
+
+To reproduce: `cargo test --release --features nightly --target <triple> --no-run`, copy the test
+binaries to the machine, run each with `--ignored --nocapture --test-threads 1` (pinned to one
+core where the CPU mixes core types).
+
 ### Choosing
 
 | situation | use |
@@ -595,7 +669,21 @@ One `Box<dyn FnOnce>` per task, as `Split` used to store them, was 14.2 / 12.8 /
 | opcode stream, nightly available | superinstructions + tail calls through a `JumpTable` |
 | open set / plugins, table built at run time | `JumpTable` / `FnTable` |
 
+## `no_std`
+
+The crate is `#![no_std]`. Without default features it needs neither `std` nor `alloc`: vtables,
+handles, `switch!`, type lists, `JumpTable`, `Execute`. The `alloc` feature (default) adds
+`Buckets`, `FnTable`, `Executor` and `Split`. CI builds both for `thumbv7em-none-eabihf`, a target
+without `std`.
+
+```toml
+functable = { version = "0.3", default-features = false }                      # core only
+functable = { version = "0.3", default-features = false, features = ["alloc"] } # + alloc
+```
+
 ## Checks
 
 `cargo test` (README examples are doctests), `cargo clippy --all-targets` (pedantic, no warnings),
-`cargo +nightly miri test` (no UB in the unsafe parts).
+`cargo +nightly miri test` (no UB in the unsafe parts). On every release tag CI also runs the
+tests natively on aarch64 Linux and under qemu on riscv64, and builds for `thumbv7em-none-eabihf`
+(no `std`), with and without `alloc`.

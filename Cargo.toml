@@ -1,6 +1,6 @@
 [package]
 name = "functable"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 description = "Hand-written vtables, type-list jump tables and keyed function tables (no_std, no dyn, no statics)"
 license = "MIT"
@@ -14,7 +14,7 @@ exclude = ["/.github"]
 members = ["macros"]
 
 [dependencies]
-functable-macros = { path = "macros", version = "=0.3.0" }
+functable-macros = { path = "macros", version = "=0.3.1" }
 
 [features]
 default = ["alloc"]

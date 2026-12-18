@@ -15,24 +15,9 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
+
+use crate::Execute;
 use core::mem::{MaybeUninit, align_of, size_of};
-
-/// One task, living for `'t`, consumed by running it; its output lives at least as long.
-pub trait Execute<'t>: Send + 't {
-    type Output: Send + 't;
-
-    fn execute(self) -> Self::Output;
-}
-
-/// A closure is a task: it lives for `'t`, so must what it returns.
-impl<'t, T: Send + 't, F: FnOnce() -> T + Send + 't> Execute<'t> for F {
-    type Output = T;
-
-    #[inline]
-    fn execute(self) -> T {
-        self()
-    }
-}
 
 /// Runs tasks; the outputs come back in the order the tasks went in.
 pub trait Executor {
@@ -267,7 +252,8 @@ impl<'a> Execute<'a> for TaskRef<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Execute, Executor, Split};
+    use super::{Executor, Split};
+    use crate::Execute;
     use alloc::rc::Rc;
     use alloc::vec::Vec;
     use core::cell::Cell;

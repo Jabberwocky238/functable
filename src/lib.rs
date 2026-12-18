@@ -19,7 +19,7 @@
 //! | [`JumpTable`] | dense `[V; N]`, built at compile time; `u8` lookup without bounds check |
 //! | [`Buckets`] (`alloc`) | values stored by type, for batch dispatch; [`ThisSlice`] is a batch receiver |
 //! | [`Threads`] | which types a set admits, hence which handles cross threads |
-//! | [`Execute`] / [`Executor`] / [`Split`] (`alloc`) | the interface executors implement; `Split` stores its tasks without `Box<dyn>` |
+//! | [`Execute`]; [`Executor`] / [`Split`] (`alloc`) | the interface executors implement; `Split` stores its tasks without `Box<dyn>` |
 //! | [`FnTable`] / [`Slot`] (`alloc`) | registry keyed by `K`, with stable slots for hot paths |
 //!
 //! ```
@@ -164,18 +164,20 @@ mod obj;
 mod set;
 #[cfg(feature = "alloc")]
 mod table;
+mod task;
 mod thin;
 mod this;
 
 #[cfg(feature = "alloc")]
 pub use buckets::{Bucket, BucketMut, Buckets};
 #[cfg(feature = "alloc")]
-pub use exec::{Execute, Executor, Split};
+pub use exec::{Executor, Split};
 pub use jump::JumpTable;
 pub use list::{Nil, TypeList, TypeRow};
 pub use obj::{Obj, ObjMut};
 pub use functable_macros::{FnSet, switch, vtable};
 pub use set::{Admits, FnSet, FnSetOf, Local, Shared, Threading, Threads};
+pub use task::Execute;
 #[cfg(feature = "alloc")]
 pub use table::{FnTable, Slot};
 pub use thin::{Thin, ThinMut, Virtual};
