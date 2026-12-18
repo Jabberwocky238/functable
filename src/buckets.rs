@@ -96,6 +96,26 @@ impl<V: FnSet> Default for Buckets<V> {
     }
 }
 
+/// Adds many values of one type: the group is looked up once, not per value (the fast way to
+/// fill; [`push`](Buckets::push) finds the group every time).
+impl<V, T> Extend<T> for Buckets<V>
+where
+    V: FnSetOf<T>,
+    T: Admits<V::Threads> + 'static,
+{
+    fn extend<I: IntoIterator<Item = T>>(&mut self, values: I) {
+        // SAFETY: the group holds `T`s (found or created by `TypeId::of::<T>`).
+        let added = unsafe {
+            self.group_of::<T>().with_vec::<T, _>(|v| {
+                let before = v.len();
+                v.extend(values);
+                v.len() - before
+            })
+        };
+        self.len += added;
+    }
+}
+
 impl<V: FnSet> Buckets<V> {
     pub fn new() -> Self {
         Self::default()
@@ -112,13 +132,22 @@ impl<V: FnSet> Buckets<V> {
         V: FnSetOf<T>,
         T: Admits<V::Threads> + 'static,
     {
+        // SAFETY: the group holds `T`s (found or created by `TypeId::of::<T>`).
+        unsafe { self.group_of::<T>().with_vec::<T, _>(|v| v.push(value)) };
+        self.len += 1;
+    }
+
+    /// The group of `T`, created if new.
+    fn group_of<T>(&mut self) -> &mut Group<V>
+    where
+        V: FnSetOf<T>,
+        T: Admits<V::Threads> + 'static,
+    {
         let i = self.group_index::<T>().unwrap_or_else(|| {
             self.groups.push(Group::new::<T>(<V as FnSetOf<T>>::VTABLE));
             self.groups.len() - 1
         });
-        // SAFETY: group `i` holds `T`s (found or created by `TypeId::of::<T>`).
-        unsafe { self.groups[i].with_vec::<T, _>(|v| v.push(value)) };
-        self.len += 1;
+        &mut self.groups[i]
     }
 
     /// The values of type `T` (empty if none were pushed).
@@ -457,5 +486,18 @@ mod tests {
             assert_eq!(drops.get(), 0);
         }
         assert_eq!(drops.get(), 100);
+    }
+
+    #[test]
+    fn extend_one_group() {
+        let mut b: Buckets<ShapeFns> = Buckets::new();
+        b.push(Square(1.0));
+        b.extend([2.0, 3.0].map(Circle));
+        b.extend((2..4).map(|i| Square(f64::from(i))));
+        b.extend(core::iter::empty::<Circle>());
+        assert_eq!((b.len(), b.groups().count()), (5, 2));
+        let sides: Vec<f64> = b.slice::<Square>().iter().map(|s| s.0).collect();
+        assert_eq!(sides, [1.0, 2.0, 3.0]);
+        assert_eq!(b.slice::<Circle>().len(), 2);
     }
 }

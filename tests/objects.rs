@@ -12,6 +12,9 @@
 //!
 //! `cargo test --release --test objects -- --ignored --nocapture`.
 
+// Timing inputs only: f64 precision is plenty.
+#![allow(clippy::cast_precision_loss)]
+
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -206,3 +209,55 @@ fn object_timing() {
     let r = all_ways(1_000_000, &time);
     assert!(agree(&r), "{r:?}");
 }
+
+/// Filling: `Buckets::push` with the types interleaved (each push finds its group anew) against
+/// pushing into one `Vec` per type by hand.
+#[test]
+#[ignore = "timing; run with --release -- --ignored --nocapture"]
+fn push_timing() {
+    const N: usize = 1_000_000;
+    let time = |name: &str, run: &dyn Fn() -> usize| {
+        let mut best = u128::MAX;
+        for _ in 0..7 {
+            let t = Instant::now();
+            black_box(run());
+            best = best.min(t.elapsed().as_micros());
+        }
+        println!("{name:<14} {best:>8} µs");
+    };
+    time("Buckets::push", &|| {
+        let mut lib: Buckets<ShapeVtable> = Buckets::new();
+        for i in 0..N {
+            let x = black_box(i as f64);
+            match i % 4 {
+                0 => lib.push(Square(x)),
+                1 => lib.push(Circle(x)),
+                2 => lib.push(Rect(x, x)),
+                _ => lib.push(Tri(x, x)),
+            }
+        }
+        lib.len()
+    });
+    time("Buckets extend", &|| {
+        let mut lib: Buckets<ShapeVtable> = Buckets::new();
+        lib.extend((0..N / 4).map(|i| Square(black_box(i as f64))));
+        lib.extend((0..N / 4).map(|i| Circle(black_box(i as f64))));
+        lib.extend((0..N / 4).map(|i| { let x = black_box(i as f64); Rect(x, x) }));
+        lib.extend((0..N / 4).map(|i| { let x = black_box(i as f64); Tri(x, x) }));
+        lib.len()
+    });
+    time("Vec per type", &|| {
+        let mut b = ByType { squares: Vec::new(), circles: Vec::new(), rects: Vec::new(), tris: Vec::new() };
+        for i in 0..N {
+            let x = black_box(i as f64);
+            match i % 4 {
+                0 => b.squares.push(Square(x)),
+                1 => b.circles.push(Circle(x)),
+                2 => b.rects.push(Rect(x, x)),
+                _ => b.tris.push(Tri(x, x)),
+            }
+        }
+        b.squares.len() + b.circles.len() + b.rects.len() + b.tris.len()
+    });
+}
+

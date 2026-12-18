@@ -155,18 +155,20 @@ InOrder.split(|s: &mut Split<'_>| {
 assert_eq!(parts, [0, 10, 20, 30]);
 ```
 
-Spawning and running tiny tasks on the calling thread, arena vs one `Box<dyn FnOnce>` per task
+The first 512 bytes of closures stay on the stack, and the list of entries is the very `Vec`
+handed to the executor, so a typical split allocates once. Spawning and running tiny tasks on
+the calling thread, arena vs one `Box<dyn FnOnce>` per task
 (`cargo test --release --test split -- --ignored --nocapture`, best of 7, two runs):
 
 | tasks per split | arena | `Box<dyn FnOnce>` | speed |
 |--:|--:|--:|--:|
-| 8 | 11.8 – 12.1 ns / task | 14.3 – 14.7 ns / task | 1.2× |
-| 64 | 6.8 – 7.1 | 12.2 – 12.8 | 1.8× |
-| 1 000 | 2.9 – 3.0 | 10.0 – 10.2 | 3.4× |
-| 100 000 | 2.9 – 3.0 | 11.4 – 11.6 | 3.9× |
+| 8 | 3.6 – 3.9 ns / task | 14.2 – 14.5 ns / task | 3.8× |
+| 64 | 3.7 – 3.8 | 12.8 – 13.1 | 3.4× |
+| 1 000 | 2.4 – 2.5 | 10.2 – 10.6 | 4.2× |
+| 100 000 | 2.3 – 2.5 | 11.0 – 11.7 | 4.7× |
 
-With a few tasks per split the saving (≈ 20 ns per split) is small next to the cost of waking
-threads; it counts when a split hands out hundreds of small tasks.
+The saving (≈ 85 ns for a split of 8) is still small next to waking a thread; it counts when
+splits are frequent or hand out many small tasks.
 
 The sections below are the layers `#[vtable]` is built on.
 
@@ -409,6 +411,17 @@ What the numbers say:
   matches the hand-written version exactly (2.13 ms) when its typed slices go to generic code;
   the generated batch call `ShapeBatch::area` costs a little more (2.72 ms) because it writes one
   result per value into a buffer that is then summed in a second pass.
+
+Filling (`push_timing`, 1 000 000 values of the four types, best of 7, two runs):
+
+| way | time |
+|---|--:|
+| `Buckets::push`, types interleaved | 2.40 – 2.57 ms |
+| `Buckets` `extend` per type | 1.01 – 1.06 ms |
+| one `Vec<T>` per type by hand | 1.02 ms |
+
+`push` finds the value's group by `TypeId` every time (≈ 1.4 ns for the fourth group);
+`extend` finds it once per batch and is as fast as a plain `Vec`.
 
 ### Choosing
 

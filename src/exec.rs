@@ -16,7 +16,6 @@ use alloc::boxed::Box;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::mem::{MaybeUninit, align_of, size_of};
-use core::ptr::NonNull;
 
 /// One task, living for `'t`, consumed by running it; its output lives at least as long.
 pub trait Execute<'t>: Send + 't {
@@ -103,53 +102,57 @@ struct Block([MaybeUninit<u8>; 16]);
 
 const BLOCK: usize = size_of::<Block>();
 
-/// Runs the closure stored at `p`, moving it out.
+/// Bytes of closures a split keeps on the stack before it allocates.
+const INLINE: usize = 512;
+
+/// Runs the closure stored at `p` (moving it out), or only drops it.
 ///
 /// # Safety
 /// `p` must hold an initialised `F`, not used again afterwards.
-unsafe fn run<F: FnOnce()>(p: NonNull<u8>) {
-    // SAFETY: the caller hands over the `F` at `p`.
-    let f = unsafe { p.cast::<F>().read() };
-    f();
+unsafe fn call<F: FnOnce()>(p: *mut u8, run: bool) {
+    let p = p.cast::<F>();
+    if run {
+        // SAFETY: the caller hands over the `F` at `p`.
+        let f = unsafe { p.read() };
+        f();
+    } else {
+        // SAFETY: as above.
+        unsafe { p.drop_in_place() };
+    }
 }
 
-/// Drops the closure stored at `p` without running it.
+/// One closure: where it is, and the function that runs or drops it. While tasks are pushed
+/// `at` is the offset into the arena (the buffer may still move); [`TaskArena::take`] turns it
+/// into the address.
+#[derive(Clone, Copy)]
+struct Raw {
+    at: *mut u8,
+    call: unsafe fn(*mut u8, bool),
+}
+
+/// Closures of any types, `FnOnce() + Send + 't`, stored back to back: the first [`INLINE`]
+/// bytes on the stack, the rest in one growable buffer (moved there whole once they do not fit:
+/// closures are plain bytes until run).
 ///
-/// # Safety
-/// As for [`run`].
-unsafe fn drop_task<F>(p: NonNull<u8>) {
-    // SAFETY: as for `run`.
-    unsafe { p.cast::<F>().drop_in_place() };
-}
-
-/// Where a task sits in the arena, and how to run or drop it.
-struct Entry {
-    offset: usize,
-    run: unsafe fn(NonNull<u8>),
-    drop: unsafe fn(NonNull<u8>),
-}
-
-/// Closures of any types, `FnOnce() + Send + 't`, stored back to back in one growable buffer.
-///
-/// The buffer may move while tasks are pushed (closures are plain bytes until run); once
-/// [`take`](Self::take) hands out the [`TaskRef`]s it no longer moves, and the closures belong to
-/// them.
+/// Its entries are the very `Vec` [`take`](Self::take) hands to the executor: no second
+/// allocation. Once taken, the arena must not move or grow; the closures belong to the
+/// [`TaskRef`]s.
 struct TaskArena<'t> {
-    buf: Vec<Block>,
+    inline: [Block; INLINE / BLOCK],
+    /// Empty while everything fits in `inline`.
+    heap: Vec<Block>,
     used: usize,
-    entries: Vec<Entry>,
-    /// The closures have been handed out: do not drop them here.
-    taken: bool,
+    entries: Vec<Raw>,
     _tasks: PhantomData<dyn FnOnce() + Send + 't>,
 }
 
 impl<'t> TaskArena<'t> {
     fn new() -> Self {
         Self {
-            buf: Vec::new(),
+            inline: [Block([MaybeUninit::uninit(); BLOCK]); INLINE / BLOCK],
+            heap: Vec::new(),
             used: 0,
             entries: Vec::new(),
-            taken: false,
             _tasks: PhantomData,
         }
     }
@@ -162,6 +165,11 @@ impl<'t> TaskArena<'t> {
         self.entries.is_empty()
     }
 
+    fn base(&mut self) -> *mut u8 {
+        if self.heap.is_empty() { self.inline.as_mut_ptr().cast() } else { self.heap.as_mut_ptr().cast() }
+    }
+
+    #[inline]
     fn push<F: FnOnce() + Send + 't>(&mut self, f: F) {
         if align_of::<F>() <= BLOCK {
             self.push_in_place(f);
@@ -172,63 +180,74 @@ impl<'t> TaskArena<'t> {
         }
     }
 
+    #[inline]
     fn push_in_place<F: FnOnce() + Send + 't>(&mut self, f: F) {
         const { assert!(align_of::<F>() <= BLOCK) };
         let offset = self.used.next_multiple_of(align_of::<F>());
         let end = offset + size_of::<F>();
-        let blocks = end.div_ceil(BLOCK);
-        if blocks > self.buf.len() {
-            let more = blocks.max(self.buf.len() * 2) - self.buf.len();
-            self.buf.resize(self.buf.len() + more, Block([MaybeUninit::uninit(); BLOCK]));
+        let cap = if self.heap.is_empty() { INLINE } else { self.heap.len() * BLOCK };
+        if end > cap {
+            self.grow(end);
         }
-        // SAFETY: `offset..end` is inside the buffer and aligned for `F` (blocks are 16-aligned,
+        // SAFETY: `offset..end` is inside the storage and aligned for `F` (blocks are 16-aligned,
         // `align_of::<F>()` divides 16); nothing else lives there.
-        unsafe {
-            let base = NonNull::new_unchecked(self.buf.as_mut_ptr().cast::<u8>());
-            base.add(offset).cast::<F>().write(f);
-        }
+        unsafe { self.base().add(offset).cast::<F>().write(f) };
         self.used = end;
-        self.entries.push(Entry {
-            offset,
-            run: run::<F>,
-            drop: drop_task::<F>,
+        if self.entries.capacity() == 0 {
+            // One allocation for a typical split, not 4 -> 8 -> 16.
+            self.entries.reserve_exact(16);
+        }
+        self.entries.push(Raw {
+            at: core::ptr::without_provenance_mut(offset),
+            call: call::<F>,
         });
+    }
+
+    /// Room for `end` bytes, in the heap.
+    #[cold]
+    fn grow(&mut self, end: usize) {
+        let blocks = end.div_ceil(BLOCK).max(2 * (self.heap.len().max(INLINE / BLOCK)));
+        if self.heap.is_empty() {
+            self.heap.reserve_exact(blocks);
+            self.heap.extend_from_slice(&self.inline);
+        }
+        self.heap.resize(blocks, Block([MaybeUninit::uninit(); BLOCK]));
     }
 
     /// One [`TaskRef`] per closure, in push order; the closures now belong to them.
     fn take(&mut self) -> Vec<TaskRef<'_>> {
-        self.taken = true;
-        let base = NonNull::new(self.buf.as_mut_ptr().cast::<u8>()).expect("Vec pointer is never null");
-        self.entries
-            .iter()
-            .map(|e| TaskRef {
-                // SAFETY: the entry's offset is inside the buffer.
-                ptr: unsafe { base.add(e.offset) },
-                run: e.run,
-                _borrow: PhantomData,
-            })
-            .collect()
+        let base = self.base();
+        let entries = core::mem::take(&mut self.entries);
+        let mut entries = core::mem::ManuallyDrop::new(entries);
+        let (ptr, len, cap) = (entries.as_mut_ptr(), entries.len(), entries.capacity());
+        for i in 0..len {
+            // SAFETY: `i < len`; the offset is inside the storage.
+            unsafe {
+                let e = &mut *ptr.add(i);
+                e.at = base.add(e.at.addr());
+            }
+        }
+        // SAFETY: `TaskRef` is a `repr(transparent)` `Raw`: same layout, same allocation.
+        unsafe { Vec::from_raw_parts(ptr.cast::<TaskRef<'_>>(), len, cap) }
     }
 }
 
 impl Drop for TaskArena<'_> {
     fn drop(&mut self) {
-        if self.taken {
-            return;
-        }
-        let Some(base) = NonNull::new(self.buf.as_mut_ptr().cast::<u8>()) else { return };
+        let base = self.base();
         for e in &self.entries {
-            // SAFETY: never handed out, so every closure is still here, dropped once.
-            unsafe { (e.drop)(base.add(e.offset)) };
+            // SAFETY: never handed out (`take` empties `entries`), so every closure is still
+            // here, dropped once.
+            unsafe { (e.call)(base.add(e.at.addr()), false) };
         }
     }
 }
 
 /// One closure in a [`TaskArena`]: running it moves the closure out. Dropped without running,
 /// the closure is leaked.
+#[repr(transparent)]
 struct TaskRef<'a> {
-    ptr: NonNull<u8>,
-    run: unsafe fn(NonNull<u8>),
+    raw: Raw,
     _borrow: PhantomData<&'a mut ()>,
 }
 
@@ -240,9 +259,9 @@ impl<'a> Execute<'a> for TaskRef<'a> {
 
     #[inline]
     fn execute(self) {
-        // SAFETY: the closure at `ptr` was handed to this `TaskRef` alone, and runs once
+        // SAFETY: the closure at `at` was handed to this `TaskRef` alone, and runs once
         // (`execute` consumes it).
-        unsafe { (self.run)(self.ptr) }
+        unsafe { (self.raw.call)(self.raw.at, true) }
     }
 }
 
