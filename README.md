@@ -1,35 +1,85 @@
 # functable
 
-在 Rust 里手写函数指针表：虚函数表、跳转表、按键注册表。`no_std`，不用 `dyn`，不用 `static` 全局变量。
-脱胎于 `mliruno/crates/moremath/src/function_pointer.rs`（`FnSet` / `FnSetOf` / `FnTable`）。
+[中文](README.zh-CN.md)
 
-| 组件 | 作用 |
+Hand-written function-pointer tables for Rust: vtables, jump tables, keyed registries.
+`no_std`, no `dyn`, no `static` globals.
+
+| piece | what it is |
 |---|---|
-| `FnSet` | 虚表：字段全是 `fn` 指针的 `Copy` 结构体 |
-| `FnSetOf<T>` | 给类型 `T` 填表；`const VTABLE: &'static Self` 编译期常量，同一个 `T` 全程序只有一份 |
-| `This` / `ThisMut` | 虚函数收到的擦除后的接收者，`unsafe cast::<T>()` 还原 |
-| `Obj` / `ObjMut` | 胖指针 `(数据, &虚表)`：手写的 `&dyn` |
-| `Virtual` / `Thin` / `ThinMut` | C++ vptr 布局：虚表指针存在对象前面，句柄只有一个字长 |
-| `TypeList` / `TypeRow` / `types!` | 编译期类型列表；下标即类型编号，`ROW` 是编译期算好的虚表数组 |
-| `JumpTable<V, N>` | 稠密 `[V; N]`，可在 `const` 里构造；`N = 256` 时 `byte(u8)` 无边界检查 |
-| `FnTable<K, V>` / `Slot`（`alloc`） | 运行期注册表（插件、文件里读到的名字），`Slot` 稳定，热路径按槽位直取 |
+| `FnSet` | the vtable: a `Copy` struct whose fields are `fn` pointers |
+| `FnSetOf<T>` | fills it for `T`; `const VTABLE: &'static Self` is a compile-time constant, one copy per `T` |
+| `This` / `ThisMut` | the erased receiver a vtable function gets; `unsafe cast::<T>()` turns it back |
+| `Obj` / `ObjMut` | fat pointer `(data, &vtable)`: a hand-made `&dyn` |
+| `Virtual` / `Thin` / `ThinMut` | C++ `vptr` layout: the vtable pointer sits in front of the value, handles are one word |
+| `TypeList` / `TypeRow` / `types!` | compile-time list of types; position = id, `ROW` = the vtables as a const array |
+| `JumpTable<V, N>` | dense `[V; N]`, buildable in a `const`; with `N = 256`, `byte(u8)` has no bounds check |
+| `FnTable<K, V>` / `Slot` (`alloc`) | run-time registry (plugins, names read from files); slots are stable for hot paths |
 
-## 和 moremath 版的区别
+## Vtable and fat pointer
 
-- 必填项从 `const OF: Self` 换成了 `const VTABLE: &'static Self`，`OF` 由它解引用得到。原因：泛型 `V`
-  下编译器没法提升 `&V::OF`（不知道 `V` 有没有内部可变性），只能由写具体类型的实现者来提升。
-- 新增擦除接收者（`This`）、胖指针（`Obj`）、单字句柄（`Thin`）、类型列表、编译期跳转表。
-- `FnTable` 的位置从 `usize` 换成 `Slot` 新类型，并补上 `update`、`values`、`Index<Slot>`。
+```rust
+use functable::{FnSet, FnSetOf, Obj, This};
 
-## 例子
+trait Shape { fn area(&self) -> f64; }
+struct Square(f64);
+struct Circle(f64);
+impl Shape for Square { fn area(&self) -> f64 { self.0 * self.0 } }
+impl Shape for Circle { fn area(&self) -> f64 { 3.0 * self.0 * self.0 } }
+
+/// The vtable: one field per function.
+#[derive(Clone, Copy)]
+struct ShapeFns { area: fn(This<'_>) -> f64 }
+impl FnSet for ShapeFns {}
+
+/// Filled for every `Shape` at once.
+impl<T: Shape> FnSetOf<T> for ShapeFns {
+    // SAFETY: this vtable is only ever paired with a `T`.
+    const VTABLE: &'static Self = &ShapeFns { area: |this| unsafe { this.cast::<T>() }.area() };
+}
+
+let (sq, ci) = (Square(2.0), Circle(1.0));
+let shapes: [Obj<'_, ShapeFns>; 2] = [Obj::new(&sq), Obj::new(&ci)];
+let total: f64 = shapes.iter().map(|o| { let (v, this) = o.parts(); (v.area)(this) }).sum();
+assert_eq!(total, 7.0);
+```
+
+## One-word handles (`vptr` in front of the value)
+
+```rust
+use functable::{FnSet, FnSetOf, Thin, This, Virtual};
+
+trait Named { fn name(&self) -> &'static str; }
+struct Dog;
+struct Cat(u8);
+impl Named for Dog { fn name(&self) -> &'static str { "dog" } }
+impl Named for Cat { fn name(&self) -> &'static str { "cat" } }
+
+#[derive(Clone, Copy)]
+struct NamedFns { name: fn(This<'_>) -> &'static str }
+impl FnSet for NamedFns {}
+impl<T: Named> FnSetOf<T> for NamedFns {
+    // SAFETY: only paired with a `T`.
+    const VTABLE: &'static Self = &NamedFns { name: |this| unsafe { this.cast::<T>() }.name() };
+}
+
+let dog: Virtual<'_, NamedFns, Dog> = Virtual::new(Dog);
+let cat: Virtual<'_, NamedFns, Cat> = Virtual::new(Cat(3));
+let pets: [Thin<'_, NamedFns>; 2] = [dog.thin(), cat.thin()];
+assert_eq!(size_of::<Thin<'_, NamedFns>>(), size_of::<usize>());
+assert_eq!(pets.map(|p| (p.vtable().name)(p.this())), ["dog", "cat"]);
+```
+
+## Jump table from a type list (bytecode dispatch)
 
 ```rust
 use functable::{FnSet, FnSetOf, JumpTable, TypeRow};
 
 trait Insn { fn exec(acc: i64, arg: i64) -> i64; }
-struct Add; struct Mul; struct Bad;
+struct Add; struct Mul; struct Neg; struct Bad;
 impl Insn for Add { fn exec(a: i64, b: i64) -> i64 { a + b } }
 impl Insn for Mul { fn exec(a: i64, b: i64) -> i64 { a * b } }
+impl Insn for Neg { fn exec(a: i64, _: i64) -> i64 { -a } }
 impl Insn for Bad { fn exec(_: i64, _: i64) -> i64 { 0 } }
 
 #[derive(Clone, Copy)]
@@ -39,16 +89,65 @@ impl<T: Insn> FnSetOf<T> for InsnFns {
     const VTABLE: &'static Self = &InsnFns { exec: T::exec };
 }
 
-// 操作码 = 在列表里的位置；整张表编译期算好
+// opcode = position in the list; the whole table is computed at compile time
 const OPS: JumpTable<InsnFns, 256> = JumpTable::from_row(
-    <functable::types![Add, Mul] as TypeRow<InsnFns, 256>>::ROW,
+    <functable::types![Add, Mul, Neg] as TypeRow<InsnFns, 256>>::ROW,
     <InsnFns as FnSetOf<Bad>>::OF,
 );
+
+let program = [(0u8, 5), (1, 3), (2, 0), (0, 1)];
+let acc = program.iter().fold(1, |acc, &(op, arg)| (OPS.byte(op).exec)(acc, arg));
+assert_eq!(acc, -17);
+assert_eq!((OPS.byte(200).exec)(9, 9), 0); // unassigned opcodes hit the fallback
 ```
 
-`cargo run --release --example dispatch`：同一个栈机解释器分别用 `match` / 跳转表 / 预解码函数指针 /
-`&dyn` / `Thin` 分派，对比耗时。
+A table of bare `fn` pointers works too:
+`const T: JumpTable<fn(&mut Vm), 256> = JumpTable::filled(nop as fn(&mut Vm)).with(1, add);`
 
-## 校验
+## Keyed registry with stable slots
 
-`cargo test`、`cargo clippy --all-targets`（pedantic 零警告）、`cargo +nightly miri test`（unsafe 部分无 UB）。
+```rust
+use functable::{FnSet, FnSetOf, FnTable};
+
+trait Codec { fn encode(x: u32) -> u32; }
+struct Plain; struct Xor;
+impl Codec for Plain { fn encode(x: u32) -> u32 { x } }
+impl Codec for Xor { fn encode(x: u32) -> u32 { x ^ 0xff } }
+
+#[derive(Clone, Copy)]
+struct CodecFns { encode: fn(u32) -> u32 }
+impl FnSet for CodecFns {}
+impl<T: Codec> FnSetOf<T> for CodecFns {
+    const VTABLE: &'static Self = &CodecFns { encode: T::encode };
+}
+
+let mut codecs: FnTable<&str, CodecFns> = FnTable::new();
+codecs.register::<Plain>("plain");
+codecs.register::<Xor>("xor");
+
+let slot = codecs.slot("xor").unwrap();     // look the name up once…
+assert_eq!((codecs[slot].encode)(1), 0xfe); // …then index by slot on the hot path
+assert!(codecs.get("zip").is_none());
+```
+
+## Dispatch timing
+
+`cargo test --release --test dispatch -- --ignored --nocapture` runs one stack-machine
+interpreter (12M instructions) dispatched five ways; one run on Apple silicon:
+
+| dispatch | time |
+|---|---|
+| `match` | 7.6 ms |
+| pre-decoded `fn` pointers | 12.8 ms |
+| `JumpTable` | 13.2 ms |
+| `Thin` | 13.8 ms |
+| `&dyn` | 13.9 ms |
+
+`match` wins when the handlers are small enough to inline; the table-based ways cost an
+indirect call, like `&dyn`. What the tables buy is control: the vtable holds exactly the
+functions you choose, ids are dense, tables are built at compile time, and handles can be one word.
+
+## Checks
+
+`cargo test` (README examples are doctests), `cargo clippy --all-targets` (pedantic, no warnings),
+`cargo +nightly miri test` (no UB in the unsafe parts).

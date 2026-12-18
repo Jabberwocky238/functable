@@ -1,7 +1,8 @@
 //! A tiny stack-machine interpreter dispatched four ways: `match`, a [`JumpTable`] of vtables
 //! built from a type list, `&dyn Trait`, and [`Thin`] one-word handles.
 //!
-//! `cargo run --release --example dispatch`
+//! The ways must agree; `dispatch_timing` (ignored by default) prints how long each takes:
+//! `cargo test --release --test dispatch -- --ignored --nocapture`.
 
 use std::hint::black_box;
 use std::time::Instant;
@@ -154,24 +155,28 @@ fn run_thin(code: &[Thin<'_, ObjFns>], vm: &mut Vm) {
     }
 }
 
-fn time<C: ?Sized>(name: &str, code: &C, run: impl Fn(&C, &mut Vm)) -> i64 {
+fn run_with<C: ?Sized>(code: &C, run: impl Fn(&C, &mut Vm)) -> i64 {
+    let mut vm = Vm { stack: Vec::with_capacity(64), pc: 0 };
+    run(black_box(code), &mut vm);
+    vm.stack[0]
+}
+
+fn time(name: &str, run: &dyn Fn() -> i64) -> i64 {
     let mut best = u128::MAX;
     let mut out = 0;
     for _ in 0..5 {
-        let mut vm = Vm { stack: Vec::with_capacity(64), pc: 0 };
         let t = Instant::now();
-        run(black_box(code), &mut vm);
+        out = run();
         best = best.min(t.elapsed().as_micros());
-        out = vm.stack[0];
     }
     println!("{name:<10} {best:>8} µs   result {out}");
     out
 }
 
-fn main() {
-    let code = program(2_000_000);
-    let threaded: Vec<(InsnFns, i64)> =
-        code.iter().map(|&(op, arg)| (*OPS.byte(op), arg)).collect();
+/// Runs `program(n)` every way through `each(name, code, runner)`; returns the five results.
+fn all_ways(n: usize, each: &dyn Fn(&str, &dyn Fn() -> i64) -> i64) -> [i64; 5] {
+    let code = program(n);
+    let threaded: Vec<(InsnFns, i64)> = code.iter().map(|&(op, arg)| (*OPS.byte(op), arg)).collect();
 
     let objs: [&dyn DynInsn; 6] = [&Push, &Add, &Mul, &Dup, &Drop, &Halt];
     let dyn_code: Vec<(&dyn DynInsn, i64)> =
@@ -200,13 +205,24 @@ fn main() {
         })
         .collect();
 
-    println!("{} instructions", code.len());
-    let r = [
-        time("match", code.as_slice(), run_match),
-        time("jump", code.as_slice(), run_jump),
-        time("threaded", threaded.as_slice(), run_threaded),
-        time("dyn", dyn_code.as_slice(), run_dyn),
-        time("thin", thin_code.as_slice(), run_thin),
-    ];
-    assert!(r.iter().all(|&x| x == r[0]));
+    [
+        each("match", &|| run_with(code.as_slice(), run_match)),
+        each("jump", &|| run_with(code.as_slice(), run_jump)),
+        each("threaded", &|| run_with(threaded.as_slice(), run_threaded)),
+        each("dyn", &|| run_with(dyn_code.as_slice(), run_dyn)),
+        each("thin", &|| run_with(thin_code.as_slice(), run_thin)),
+    ]
+}
+
+#[test]
+fn dispatch_ways_agree() {
+    let r = all_ways(1_000, &|_, run| run());
+    assert!(r.iter().all(|&x| x == r[0]), "{r:?}");
+}
+
+#[test]
+#[ignore = "timing; run with --release -- --ignored --nocapture"]
+fn dispatch_timing() {
+    let r = all_ways(2_000_000, &time);
+    assert!(r.iter().all(|&x| x == r[0]), "{r:?}");
 }

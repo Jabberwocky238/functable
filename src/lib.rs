@@ -59,3 +59,11 @@ pub use set::{FnSet, FnSetOf};
 pub use table::{FnTable, Slot};
 pub use thin::{Thin, ThinMut, Virtual};
 pub use this::{This, ThisMut};
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+struct ReadmeDoctests;
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.zh-CN.md")]
+struct ReadmeZhDoctests;
