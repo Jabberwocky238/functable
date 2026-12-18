@@ -11,16 +11,9 @@ pub trait TypeList<V: FnSet> {
     const LEN: usize;
 
     /// The vtable of the `i`-th type. Compiles to a chain of compares the optimiser usually
-    /// folds when `i` is known; for a run-time `i` prefer a [`JumpTable`](crate::JumpTable).
+    /// folds when `i` is known; for a run-time `i` use [`switch!`](crate::switch) (a closed
+    /// list in a hot loop) or a [`JumpTable`](crate::JumpTable).
     fn nth(i: usize) -> Option<V>;
-
-    /// Runs `f` on the `i`-th type's vtable; `None` past the end.
-    ///
-    /// Unlike a [`JumpTable`](crate::JumpTable) lookup, every branch calls `f` with a
-    /// **constant** vtable, so after inlining the function pointers become direct calls the
-    /// optimiser can inline: the chain folds into one `match` over `i`, handlers inlined.
-    /// Use it for a closed, small set on a hot path.
-    fn dispatch<R>(i: usize, f: impl FnOnce(V) -> R) -> Option<R>;
 
     /// Every vtable, in order.
     fn for_each(f: &mut impl FnMut(usize, V)) {
@@ -38,13 +31,6 @@ impl<V: FnSet> TypeList<V> for Nil {
         None
     }
 
-    // Forced: plain `#[inline]` leaves the chain uninlined (typelist 8.3 -> 9.4 ms in tests/dispatch.rs).
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    fn dispatch<R>(_: usize, _: impl FnOnce(V) -> R) -> Option<R> {
-        None
-    }
-
     fn for_each_from(_: usize, _: &mut impl FnMut(usize, V)) {}
 }
 
@@ -57,17 +43,6 @@ impl<V: FnSetOf<H>, H, Tail: TypeList<V>> TypeList<V> for (H, Tail) {
             Some(<V as FnSetOf<H>>::OF)
         } else {
             Tail::nth(i - 1)
-        }
-    }
-
-    // Forced: plain `#[inline]` leaves the chain uninlined (typelist 8.3 -> 9.4 ms in tests/dispatch.rs).
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    fn dispatch<R>(i: usize, f: impl FnOnce(V) -> R) -> Option<R> {
-        if i == 0 {
-            Some(f(<V as FnSetOf<H>>::OF))
-        } else {
-            Tail::dispatch(i - 1, f)
         }
     }
 
@@ -149,8 +124,6 @@ mod tests {
         assert_eq!(<Nil as TypeList<IdFns>>::LEN, 0);
         assert_eq!(<Abc as TypeList<IdFns>>::nth(1).map(|f| (f.id)()), Some(20));
         assert!(<Abc as TypeList<IdFns>>::nth(3).is_none());
-        assert_eq!(<Abc as TypeList<IdFns>>::dispatch(2, |f| (f.id)() + 1), Some(31));
-        assert_eq!(<Abc as TypeList<IdFns>>::dispatch(3, |f| (f.id)()), None);
         let mut seen = [0u32; 3];
         <Abc as TypeList<IdFns>>::for_each(&mut |i, f| seen[i] = (f.id)());
         assert_eq!(seen, [10, 20, 30]);

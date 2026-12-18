@@ -327,13 +327,10 @@ fn generate(tr: &mut ItemTrait) -> Result<TokenStream> {
             };
             let iter = if m.mutable { quote!(iter_mut) } else { quote!(iter) };
             if let Some(r) = &m.output_ty {
-                fields.push(quote!(#batch: for<#(#lts),*> fn(#slice_ty, #(#args,)* &mut [#r])));
+                fields.push(quote!(#batch: for<#(#lts),*> fn(#slice_ty, #(#args,)* &mut dyn FnMut(&[#r]))));
                 fills.push(quote! {
-                    #batch: |xs, #(#names,)* out| {
-                        let xs = unsafe { xs.cast::<#t>() };
-                        for (o, x) in out.iter_mut().zip(xs.#iter()) {
-                            *o = <#t as #name>::#ident(x, #(#names),*);
-                        }
+                    #batch: |xs, #(#names,)* each| unsafe {
+                        xs.map_chunks::<#t, _>(|x| <#t as #name>::#ident(x, #(#names),*), each)
                     }
                 });
             } else {
@@ -398,14 +395,11 @@ fn generate(tr: &mut ItemTrait) -> Result<TokenStream> {
                 });
                 (decl, body)
             } else if let Some(r) = &m.output_ty {
-                let decl = quote!(fn #ident #generics(&self, #(#params,)* out: &mut [#r]));
+                let decl = quote!(fn #ident #generics(&self, #(#params,)* each: impl FnMut(&[#r])));
                 let body = quote!({
-                    assert_eq!(out.len(), self.len(), "one output slot per value");
-                    let mut at = 0;
+                    let mut each = each;
                     for g in self.groups() {
-                        let n = g.len();
-                        (g.vtable().#batch)(g.items(), #(#names,)* &mut out[at..at + n]);
-                        at += n;
+                        (g.vtable().#batch)(g.items(), #(#names,)* &mut each);
                     }
                 });
                 (decl, body)
@@ -421,7 +415,7 @@ fn generate(tr: &mut ItemTrait) -> Result<TokenStream> {
         });
         let (decls, bodies): (Vec<_>, Vec<_>) = decls_and_bodies.unzip();
         let doc = format!(
-            "Batch calls of [`{name}`]'s `#[batch]` methods over a [`Buckets`](::functable::Buckets): one indirect call per type, a monomorphised loop over that type's values. Results come in bucket order. Arguments are passed to every value, so they must be `Copy`."
+            "Batch calls of [`{name}`]'s `#[batch]` methods over a [`Buckets`](::functable::Buckets): one indirect call per type, a monomorphised loop over that type's values. Methods with a result hand the results to `each` in bucket order, a chunk at a time (`ThisSlice::CHUNK`, from a buffer on the stack). Arguments are passed to every value, so they must be `Copy`."
         );
         quote! {
             #[doc = #doc]

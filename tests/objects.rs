@@ -2,12 +2,9 @@
 //!
 //! | way | what is called |
 //! |---|---|
-//! | `enum` | `match` on an enum (closed set, handlers inlined): the baseline |
-//! | `dyn` | `&dyn Shape`, shuffled: indirect call, target changes unpredictably |
-//! | `obj` | [`Obj`], shuffled: the same, with a hand-written vtable |
-//! | `obj sorted` | [`Obj`]s sorted by [`Obj::type_key`]: runs of one target, branch predicts |
-//! | `buckets` | one `Vec<T>` per type, a monomorphic loop each: no indirect call, inlined |
-//! | `Buckets batch` | [`Buckets`] + generated `ShapeBatch::area`: one indirect call per type |
+//! | `enum` | `match` on an enum, shuffled (closed set, handlers inlined): the baseline |
+//! | `buckets` | hand-written: one `Vec<T>` per type, a monomorphic loop each (the reference) |
+//! | `Buckets batch` | [`Buckets`] + generated `ShapeBatch::area`: one indirect call per type, results a chunk at a time |
 //! | `Buckets slices` | [`Buckets::slice`] per type into generic code: monomorphic, inlined |
 //!
 //! `cargo test --release --test objects -- --ignored --nocapture`.
@@ -18,9 +15,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use std::cell::RefCell;
-
-use functable::{Buckets, Obj, vtable};
+use functable::{Buckets, vtable};
 
 #[vtable]
 trait Shape {
@@ -100,26 +95,6 @@ impl ByType {
     }
 
     /// Every shape as an `Obj`, in a shuffled order (xorshift, fixed seed).
-    fn shuffled_objs(&self) -> Vec<Obj<'_, ShapeVtable>> {
-        let mut v: Vec<Obj<'_, ShapeVtable>> = Vec::new();
-        v.extend(self.squares.iter().map(Obj::new));
-        v.extend(self.circles.iter().map(Obj::new));
-        v.extend(self.rects.iter().map(Obj::new));
-        v.extend(self.tris.iter().map(Obj::new));
-        shuffle(&mut v);
-        v
-    }
-
-    fn shuffled_dyns(&self) -> Vec<&dyn Shape> {
-        let mut v: Vec<&dyn Shape> = Vec::new();
-        v.extend(self.squares.iter().map(|s| s as &dyn Shape));
-        v.extend(self.circles.iter().map(|s| s as &dyn Shape));
-        v.extend(self.rects.iter().map(|s| s as &dyn Shape));
-        v.extend(self.tris.iter().map(|s| s as &dyn Shape));
-        shuffle(&mut v);
-        v
-    }
-
     fn shuffled_enums(&self) -> Vec<AnyShape> {
         let mut v: Vec<AnyShape> = Vec::new();
         v.extend(self.squares.iter().map(|s| AnyShape::Square(Square(s.0))));
@@ -145,10 +120,10 @@ fn shuffle<T>(v: &mut [T]) {
 /// The library container holding the same shapes.
 fn lib_buckets(b: &ByType) -> Buckets<ShapeVtable> {
     let mut lib = Buckets::new();
-    b.squares.iter().for_each(|s| lib.push(Square(s.0)));
-    b.circles.iter().for_each(|s| lib.push(Circle(s.0)));
-    b.rects.iter().for_each(|s| lib.push(Rect(s.0, s.1)));
-    b.tris.iter().for_each(|s| lib.push(Tri(s.0, s.1)));
+    lib.extend(b.squares.iter().map(|s| Square(s.0)));
+    lib.extend(b.circles.iter().map(|s| Circle(s.0)));
+    lib.extend(b.rects.iter().map(|s| Rect(s.0, s.1)));
+    lib.extend(b.tris.iter().map(|s| Tri(s.0, s.1)));
     lib
 }
 
@@ -168,22 +143,14 @@ fn time(name: &str, run: &dyn Fn() -> f64) -> f64 {
 fn all_ways(n: usize, each: &dyn Fn(&str, &dyn Fn() -> f64) -> f64) -> Vec<f64> {
     let b = ByType::new(n);
     let enums = b.shuffled_enums();
-    let dyns = b.shuffled_dyns();
-    let objs = b.shuffled_objs();
-    let mut sorted = objs.clone();
-    sorted.sort_by_key(|o| o.type_key());
     let lib = lib_buckets(&b);
-    let out = RefCell::new(vec![0.0; lib.len()]);
     vec![
         each("enum", &|| black_box(&enums).iter().map(AnyShape::area).sum()),
-        each("dyn", &|| black_box(&dyns).iter().map(|s| s.area()).sum()),
-        each("obj", &|| sum(black_box(&objs))),
-        each("obj sorted", &|| sum(black_box(&sorted))),
         each("buckets", &|| black_box(&b).total()),
         each("Buckets batch", &|| {
-            let mut out = out.borrow_mut();
-            ShapeBatch::area(black_box(&lib), &mut out);
-            out.iter().sum()
+            let mut total = 0.0;
+            ShapeBatch::area(black_box(&lib), |xs| total += xs.iter().sum::<f64>());
+            total
         }),
         each("Buckets slices", &|| {
             let lib = black_box(&lib);
@@ -210,8 +177,7 @@ fn object_timing() {
     assert!(agree(&r), "{r:?}");
 }
 
-/// Filling: `Buckets::push` with the types interleaved (each push finds its group anew) against
-/// pushing into one `Vec` per type by hand.
+/// Filling: `Buckets::extend` per type against pushing into one `Vec` per type by hand.
 #[test]
 #[ignore = "timing; run with --release -- --ignored --nocapture"]
 fn push_timing() {
@@ -225,19 +191,6 @@ fn push_timing() {
         }
         println!("{name:<14} {best:>8} µs");
     };
-    time("Buckets::push", &|| {
-        let mut lib: Buckets<ShapeVtable> = Buckets::new();
-        for i in 0..N {
-            let x = black_box(i as f64);
-            match i % 4 {
-                0 => lib.push(Square(x)),
-                1 => lib.push(Circle(x)),
-                2 => lib.push(Rect(x, x)),
-                _ => lib.push(Tri(x, x)),
-            }
-        }
-        lib.len()
-    });
     time("Buckets extend", &|| {
         let mut lib: Buckets<ShapeVtable> = Buckets::new();
         lib.extend((0..N / 4).map(|i| Square(black_box(i as f64))));

@@ -76,7 +76,7 @@ pub trait FnSet: Copy + 'static {
 /// | [`ObjMut`](crate::ObjMut), [`ThinMut`](crate::ThinMut), [`BucketMut`](crate::BucketMut) (like `&mut T`) | `SEND` | `SYNC` |
 /// | [`Buckets`](crate::Buckets) (owns `T`s) | `SEND` | `SYNC` |
 ///
-/// The check is made where a value enters a handle (`Obj::new`, `Buckets::push`, ...), so it
+/// The check is made where a value enters a handle (`Obj::new`, `Buckets::extend`, ...), so it
 /// holds whatever `FnSetOf` impls exist. `#[derive(FnSet)]` reads the constraint off
 /// `#[fnset(..)]` (`Send` / `Sync` among the bounds), `#[vtable]` off the trait's supertraits.
 ///

@@ -87,13 +87,12 @@ fn thin_handles() {
 #[test]
 fn batch_over_buckets() {
     let mut b: Buckets<ShapeVtable> = Buckets::new();
-    b.push(Square(1.0));
-    b.push(Circle(1.0));
-    b.push(Square(2.0));
+    b.extend([Square(1.0), Square(2.0)]);
+    b.extend([Circle(1.0)]);
 
-    // one indirect call per type, monomorphised loop inside
-    let mut out = vec![0.0; b.len()];
-    b.scaled(10.0, &mut out);
+    // one indirect call per type, monomorphised loop inside; results a chunk at a time
+    let mut out = Vec::new();
+    b.scaled(10.0, |xs| out.extend_from_slice(xs));
     assert_eq!(out, [10.0, 40.0, 30.0]); // bucket order: squares, then circles
 
     // typed access goes straight to generic code, monomorphised
@@ -169,10 +168,8 @@ fn exclusive_handles() {
 #[test]
 fn parallel_batch() {
     let mut b: Buckets<JobVtable> = Buckets::new();
-    for i in 0..1000 {
-        b.push(Counter(i));
-        b.push(Doubler(i));
-    }
+    b.extend((0..1000).map(Counter));
+    b.extend((0..1000).map(Doubler));
     // every type's values cut into chunks, each chunk run on its own thread
     std::thread::scope(|s| {
         for g in b.groups_mut() {

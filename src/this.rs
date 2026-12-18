@@ -100,6 +100,9 @@ pub struct ThisSlice<'a> {
 }
 
 impl<'a> ThisSlice<'a> {
+    /// How many results [`map_chunks`](Self::map_chunks) hands over at a time.
+    pub const CHUNK: usize = 128;
+
     /// # Safety
     /// `ptr` must point to `len` initialised values of one type, borrowed (shared) for `'a`.
     #[cfg_attr(not(feature = "alloc"), allow(dead_code))]
@@ -119,6 +122,30 @@ impl<'a> ThisSlice<'a> {
     pub unsafe fn cast<T>(self) -> &'a [T] {
         // SAFETY: the caller vouches for `T`; `len` values borrowed for `'a`.
         unsafe { core::slice::from_raw_parts(self.ptr.cast::<T>().as_ptr(), self.len) }
+    }
+
+    /// Maps every value through `f` and hands the results to `each` in order, [`CHUNK`](Self::CHUNK)
+    /// at a time from a buffer on the stack: results never go through memory beyond the cache, and
+    /// `each` (behind `dyn`) is called once per chunk, not per value. What `#[batch]` methods
+    /// with a result are made of.
+    ///
+    /// # Safety
+    /// Same as [`This::cast`].
+    #[inline]
+    pub unsafe fn map_chunks<T, R>(self, mut f: impl FnMut(&T) -> R, each: &mut dyn FnMut(&[R])) {
+        use core::mem::MaybeUninit;
+        let mut buf = [const { MaybeUninit::<R>::uninit() }; Self::CHUNK];
+        // SAFETY: the caller vouches for `T`.
+        for xs in unsafe { self.cast::<T>() }.chunks(Self::CHUNK) {
+            for (o, x) in buf.iter_mut().zip(xs) {
+                o.write(f(x));
+            }
+            // SAFETY: the first `xs.len()` slots were just written.
+            let done = unsafe { core::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<R>(), xs.len()) };
+            each(done);
+            // SAFETY: written above, dropped once (leaked instead if `each` panics).
+            unsafe { core::ptr::drop_in_place(done) };
+        }
     }
 
     pub fn len(self) -> usize {

@@ -14,7 +14,8 @@ Hand-written function-pointer tables for Rust: vtables, jump tables, keyed regis
 | `This` / `ThisMut` | the erased receiver a vtable function gets; `unsafe cast::<T>()` turns it back |
 | `Obj` / `ObjMut` | fat pointer `(data, &vtable)`: a hand-made `&dyn`; `type_key` to sort / group by type |
 | `Virtual` / `Thin` / `ThinMut` | C++ `vptr` layout: the vtable pointer sits in front of the value, handles are one word |
-| `TypeList` / `TypeRow` / `types!` | compile-time list of types; position = id, `ROW` = the vtables as a const array, `dispatch` = inlined `match` |
+| `switch!` | a closed list of types dispatched by position: a literal `match`, handlers inlined |
+| `TypeList` / `TypeRow` / `types!` | compile-time list of types; position = id, `ROW` = the vtables as a const array |
 | `JumpTable<V, N>` | dense `[V; N]`, buildable in a `const`; with `N = 256`, `byte(u8)` has no bounds check |
 | `Buckets<V>` (`alloc`) | values stored by type: typed slices for generic code, one indirect call per type for batch calls |
 | `Threads<SEND, SYNC>` | which types a set admits, hence which handles cross threads |
@@ -59,9 +60,9 @@ assert_eq!(total(&mixed), 4.0);                    // dynamic: the same function
 
 // batch: values stored by type, one indirect call per type, a monomorphised loop inside
 let mut b: Buckets<ShapeVtable> = Buckets::new();
-b.push(Square(1.0)); b.push(Circle(1.0)); b.push(Square(2.0));
-let mut out = vec![0.0; b.len()];
-ShapeBatch::scaled(&b, 10.0, &mut out);            // `ShapeBatch` is generated
+b.extend([Square(1.0), Square(2.0)]); b.extend([Circle(1.0)]); // one group lookup per batch
+let mut out = Vec::new();
+ShapeBatch::scaled(&b, 10.0, |xs| out.extend_from_slice(xs)); // `ShapeBatch` is generated
 assert_eq!(out, [10.0, 40.0, 30.0]);               // bucket order: squares, then circles
 assert_eq!(total(b.slice::<Square>()), 5.0);       // typed access: monomorphised
 ```
@@ -74,7 +75,7 @@ What it generates for `trait Shape`:
 | `impl FnSetOf<T: Shape>` | fills it; adds `T: 'static` when a method returns a borrow of `self` |
 | `impl Shape for ObjMut / ThinMut` | always |
 | `impl Shape for Obj / Thin` | when every method takes `&self` (they only lend `&T`) |
-| `trait ShapeBatch` for `Buckets<ShapeVtable>` | when a method has `#[batch]`; `&self` methods write one result per value into `out`, `&mut self` methods run in place; arguments go to every value, so they must be `Copy` |
+| `trait ShapeBatch` for `Buckets<ShapeVtable>` | when a method has `#[batch]`; `&self` methods hand their results to a closure a chunk at a time (from a buffer on the stack), `&mut self` methods run in place; arguments go to every value, so they must be `Copy` |
 | `type Threads` | from the supertraits, see [Threads](#threads) |
 
 The rules are those of `dyn`: a method without `self`, a generic method, or one using `Self` in its
@@ -86,7 +87,7 @@ without receiver, as in a jump table, or entries from several traits), use `#[de
 
 Erasing the type erases what the compiler knows about `Send` / `Sync`, so every set declares which
 types it admits: `type Threads = Threads<SEND, SYNC>`. Handles accept only such types (checked
-where a value enters: `Obj::new`, `Buckets::push`, ...) and in return cross threads like the
+where a value enters: `Obj::new`, `Buckets::extend`, ...) and in return cross threads like the
 reference they stand for:
 
 | handle | `Send` when | `Sync` when |
@@ -113,7 +114,7 @@ struct Counter(u64);
 impl Job for Counter { fn run(&mut self, step: u64) { self.0 += step; } }
 
 let mut b: Buckets<JobVtable> = Buckets::new();
-for i in 0..1000 { b.push(Counter(i)); }
+b.extend((0..1000).map(Counter));
 std::thread::scope(|s| {
     for g in b.groups_mut() {
         for mut chunk in g.chunks_mut(256) {
@@ -156,19 +157,8 @@ assert_eq!(parts, [0, 10, 20, 30]);
 ```
 
 The first 512 bytes of closures stay on the stack, and the list of entries is the very `Vec`
-handed to the executor, so a typical split allocates once. Spawning and running tiny tasks on
-the calling thread, arena vs one `Box<dyn FnOnce>` per task
-(`cargo test --release --test split -- --ignored --nocapture`, best of 7, two runs):
-
-| tasks per split | arena | `Box<dyn FnOnce>` | speed |
-|--:|--:|--:|--:|
-| 8 | 3.6 – 3.9 ns / task | 14.2 – 14.5 ns / task | 3.8× |
-| 64 | 3.7 – 3.8 | 12.8 – 13.1 | 3.4× |
-| 1 000 | 2.4 – 2.5 | 10.2 – 10.6 | 4.2× |
-| 100 000 | 2.3 – 2.5 | 11.0 – 11.7 | 4.7× |
-
-The saving (≈ 85 ns for a split of 8) is still small next to waking a thread; it counts when
-splits are frequent or hand out many small tasks.
+handed to the executor, so a typical split allocates once: ≈ 3.6 ns per task for a split of 8,
+2.3 ns for large ones, against 11 – 14 ns with one `Box<dyn FnOnce>` per task (see Benchmarks).
 
 The sections below are the layers `#[vtable]` is built on.
 
@@ -216,7 +206,37 @@ assert_eq!(size_of::<Thin<'_, NamedFns>>(), size_of::<usize>());
 assert_eq!(pets.map(|p| (p.vtable().name)(p.this())), ["dog", "cat"]);
 ```
 
-## Jump table from a type list (bytecode dispatch)
+## `switch!`: a closed set, dispatched by position
+
+The macro writes a `match` out: arm `i` binds the closure's parameter to the `i`-th type's
+vtable, a constant, so every call through it is direct and inlined. As fast as the hand-written
+`match`, at 8 arms and at 100 (see Benchmarks).
+
+```rust
+use functable::{FnSet, switch};
+
+trait Insn { fn exec(acc: i64, arg: i64) -> i64; }
+struct Add; struct Mul; struct Neg; struct Bad;
+impl Insn for Add { fn exec(a: i64, b: i64) -> i64 { a + b } }
+impl Insn for Mul { fn exec(a: i64, b: i64) -> i64 { a * b } }
+impl Insn for Neg { fn exec(a: i64, _: i64) -> i64 { -a } }
+impl Insn for Bad { fn exec(_: i64, _: i64) -> i64 { 0 } }
+
+#[derive(Clone, Copy, FnSet)]
+#[fnset(Insn)]
+struct InsnFns { exec: fn(i64, i64) -> i64 }
+
+let program = [(0u8, 5), (1, 3), (2, 0), (0, 1)];
+let acc = program.iter().fold(1, |acc, &(op, arg)| {
+    // opcode = position; any other opcode runs `Bad`
+    switch!(op, InsnFns, [Add, Mul, Neg], Bad, |v| (v.exec)(acc, arg))
+});
+assert_eq!(acc, -17);
+// without a default: `Option`, `None` past the end
+assert_eq!(switch!(7u8, InsnFns, [Add, Mul, Neg], |v| (v.exec)(1, 1)), None);
+```
+
+## Jump table from a type list (run-time tables, tail calls)
 
 ```rust
 use functable::{FnSet, FnSetOf, JumpTable, TypeRow};
@@ -243,6 +263,10 @@ let acc = program.iter().fold(1, |acc, &(op, arg)| (OPS.byte(op).exec)(acc, arg)
 assert_eq!(acc, -17);
 assert_eq!((OPS.byte(200).exec)(9, 9), 0); // unassigned opcodes hit the fallback
 ```
+
+For a closed set in a hot loop prefer `switch!`: a `JumpTable` call is indirect, so the handler is
+not inlined (2.2× slower when the opcode is predictable). It is the tool when entries are set at
+run time, and the vehicle for tail calls (`become` through `OPS.byte(op)`).
 
 A table of bare `fn` pointers works too:
 `const T: JumpTable<fn(&mut Vm), 256> = JumpTable::filled(nop as fn(&mut Vm)).with(1, add);`
@@ -312,6 +336,10 @@ impl<T: Shape> FnSetOf<T> for ShapeFns {
 
 ## Benchmarks
 
+Only the fast ways are kept, each against a plain `match` / hand-written baseline; slower ones
+(indirect call per item, `&dyn`, per-value `push`, results through a big buffer, recursive type
+list dispatch) were measured, then removed from the crate.
+
 ### Environment
 
 | | |
@@ -319,8 +347,8 @@ impl<T: Shape> FnSetOf<T> for ShapeFns {
 | machine | Apple M5 Max, 18 cores (6 performance + 12 efficiency), 128 GiB, macOS 26.6 |
 | toolchain | `rustc 1.102.0-nightly (064405c5f 2026-12-02)`, `aarch64-apple-darwin` |
 | build | `cargo test --release` (default release profile: `opt-level = 3`, no LTO, 16 codegen units) |
-| code | functable 0.2.0 |
-| load | load average ≈ 17 – 20 during the runs (other jobs on the machine): treat ±1 ms as noise |
+| code | functable 0.3.0 |
+| load | load average ≈ 15 – 17 during the runs (other jobs on the machine): treat ±5 % as noise |
 
 ### Method
 
@@ -328,110 +356,124 @@ impl<T: Shape> FnSetOf<T> for ShapeFns {
   least disturbed run). The whole bench was then run **3 times**; the tables list all three
   and their **median**, in milliseconds.
 - The input goes through `std::hint::black_box`, so nothing is computed at compile time.
-- Every way must produce the same result (`25999976` / `143500000`), asserted by the test; the
-  small `*_agree` tests check the same at size 1 000 on every `cargo test`.
-- "speed vs" is median(baseline) / median(way): above 1× is faster than the baseline.
+- Every way must produce the same result, asserted by the test; the small `*_agree` tests check
+  the same on every `cargo test`.
+- "speed" is median(baseline) / median(way): above 1× is faster than the baseline.
 
 ### 1. Interpreter (`tests/dispatch.rs`)
 
 A stack machine with 6 instructions (`Push`, `Add`, `Mul`, `Dup`, `Drop`, `Halt`). The program is
 `Push 1`, then 2 000 000 times `Push k; Dup; Mul; Add; Push 3; Drop` (k = i mod 7), then `Halt`:
-**12 000 002 instructions**. The handlers are tiny (a push or pop on a `Vec<i64>`), so the time is
-dominated by dispatch: the worst case for indirect calls and the best case for inlining.
-"ns / item" divides by the 12 000 002 original instructions, also for the fused programs (it is
-the cost per unit of work, not per executed op).
+**12 000 002 instructions**. The handlers are tiny, so the time is dispatch. "ns / item" divides
+by the 12 000 002 original instructions, also for the fused programs.
 
 ```sh
 cargo test --release --features nightly --test dispatch -- --ignored --nocapture
 ```
 
-| way | what it measures | run 1 | run 2 | run 3 | median | ns / item | speed vs `match` |
+| way | what it measures | run 1 | run 2 | run 3 | median | ns / item | speed |
 |---|---|--:|--:|--:|--:|--:|--:|
-| `match` | Rust `match` on the opcode, handlers inlined | 8.64 | 8.82 | 9.45 | **8.82** | 0.74 | 1.00× |
-| `jump` | `JumpTable::byte` lookup + indirect call from a central loop | 14.06 | 14.53 | 13.76 | **14.06** | 1.17 | 0.63× |
-| `threaded` | program pre-decoded to `fn` pointers, indirect call from a loop | 13.71 | 13.69 | 14.01 | **13.71** | 1.14 | 0.64× |
-| `dyn` | `&dyn Trait` per instruction | 14.64 | 14.74 | 15.43 | **14.74** | 1.23 | 0.60× |
-| `thin` | one-word `Thin` handle per instruction | 14.76 | 14.71 | 14.68 | **14.71** | 1.23 | 0.60× |
-| `typelist` | ① `TypeList::dispatch`: unrolled `match`, constant vtables | 9.27 | 9.37 | 9.06 | **9.27** | 0.77 | 0.95× |
-| `super+match` | ③ fused program, run by `match` | 2.38 | 2.37 | 2.54 | **2.38** | 0.20 | 3.71× |
-| `super+jump` | ③ fused program, run by `JumpTable` | 2.95 | 2.94 | 2.85 | **2.94** | 0.24 | 3.00× |
-| `super+typelist` | ③ fused program, run by `TypeList::dispatch` | 3.47 | 3.32 | 3.52 | **3.47** | 0.29 | 2.54× |
-| `tail` | ② `become` tail call from handler to handler | 10.49 | 10.42 | 10.20 | **10.42** | 0.87 | 0.85× |
-| `super+tail` | ② + ③ | 2.29 | 2.22 | 2.13 | **2.22** | 0.18 | 3.98× |
+| `match` | Rust `match` on the opcode (baseline) | 9.67 | 9.99 | 8.96 | **9.67** | 0.81 | 1.00× |
+| `switch` | `switch!` over the type list | 9.67 | 9.56 | 9.26 | **9.56** | 0.80 | 1.01× |
+| `super+match` | program fused into superinstructions, run by `match` (baseline) | 2.54 | 2.60 | 2.65 | **2.60** | 0.22 | 3.72× |
+| `super+switch` | fused, run by `switch!` | 2.39 | 2.37 | 2.47 | **2.39** | 0.20 | 4.05× |
+| `super+tail` | fused, `become` from handler to handler through a `JumpTable` (nightly) | 2.13 | 2.20 | 2.27 | **2.20** | 0.18 | 4.40× |
 
-What the numbers say:
+- **`switch!` is a `match`**: the macro writes the arms out, each calling a constant vtable, so
+  the code is what the hand-written `match` gives. The type-list recursion it replaces
+  (`TypeList::dispatch`) was 46 % slower on the fused program: the same compares, laid out worse.
+  A type that is both listed and the default goes to `_` alone; two identical arms cost the
+  same 46 %.
+- **Superinstructions** cut the dispatches: `Push k; Dup; Mul; Add` → `PushSqAdd k` and
+  `Push 3; Drop` → `PushDrop`, 62 → 22 ops per 10 iterations (a favourable program).
+- **Tail calls** (nightly) give each handler its own indirect jump to the next: the fastest.
+- With 8 opcodes LLVM compiles the `match` to a compare tree, not a jump table; forcing one
+  (`-C llvm-args=-min-jump-table-entries=4`) changed nothing measurable.
 
-- **Every indirect-call way costs about the same** (`jump`, `threaded`, `dyn`, `thin`: 13.7 – 14.7 ms,
-  ≈ 1.1 – 1.2 ns per instruction): the price is the call itself (spill, call, return, and a
-  branch the predictor sees from one site), not how the target is found. A hand-written vtable
-  is as fast as `&dyn`, not faster.
-- **① `TypeList::dispatch`** gets within ~6 % of `match` (9.3 vs 8.8 ms) because each arm calls a
-  *constant* function pointer, which the optimiser turns into a direct, inlined call. It needs
-  `#[inline(always)]`: with plain `#[inline]` it measured ~13 % slower.
-- **② tail calls** remove the central loop: 10.4 ms, 1.35× faster than `jump`, still behind
-  `match` (the handlers cannot be inlined into each other through a table).
-- **③ superinstructions** reduce the number of dispatches: `Push k; Dup; Mul; Add` → `PushSqAdd k`
-  and `Push 3; Drop` → `PushDrop`, so each 6-op iteration becomes 2 ops (62 → 22 for 10
-  iterations). This is a deliberately favourable program; the gain in practice is roughly the
-  fraction of dispatches removed.
-- **② + ③** is the fastest (2.2 ms): fewer dispatches, each a direct jump to the next handler.
+### 2. A table of 100 functions (`tests/big.rs`)
 
-### 2. Heterogeneous objects (`tests/objects.rs`)
+100 handlers `H<0>` … `H<99>` (different code each), 10 000 000 instructions, each with an operand
+read from memory; opcodes random (unpredictable) or cyclic `0, 1, …, 99, 0, …` (predictable).
 
-Four shape types (`Square`, `Circle`, `Rect`, `Tri`), 1 000 000 of each, **4 000 000 objects**,
-shuffled with a fixed-seed xorshift; the bench sums their areas. `Shape` is a `#[vtable]` trait
-with `#[batch] fn area`. The work per item is a multiply or two, so the cost is again the call
-and, when shuffled, the mispredicted branch.
+```sh
+cargo test --release --test big -- --ignored --nocapture
+```
+
+| stream | way | run 1 | run 2 | run 3 | median | ns / op | speed |
+|---|---|--:|--:|--:|--:|--:|--:|
+| random | `match`, 100 arms (baseline) | 62.85 | 63.66 | 61.52 | **62.85** | 6.29 | 1.00× |
+| random | `switch!` | 62.93 | 60.30 | 61.87 | **61.87** | 6.19 | 1.02× |
+| random | `JumpTable` (indirect call) | 58.76 | 57.98 | 58.14 | **58.14** | 5.81 | 1.08× |
+| cyclic | `match`, 100 arms (baseline) | 6.05 | 4.89 | 5.39 | **5.39** | 0.54 | 1.00× |
+| cyclic | `switch!` | 5.81 | 5.82 | 5.91 | **5.82** | 0.58 | 0.93× |
+| cyclic | `JumpTable` (indirect call) | 12.65 | 12.83 | 12.52 | **12.65** | 1.27 | 0.43× |
+
+- At 100 arms LLVM builds the jump table itself: `match` and `switch!` compile to
+  `adr; ldrsw; br`, `JumpTable` to a `blr` call.
+- **Random**: every way pays one mispredicted indirect branch (≈ 6 ns); they are within 8 %.
+- **Predictable**: `switch!` / `match` inline the handlers, 2.2× faster than calling through
+  `fn` pointers. Use `switch!` for a closed set; `JumpTable` when the table is built at run time
+  or for tail calls.
+- Pitfall found on the way: with the loop index as operand, LLVM strength-reduced
+  `x * (2K + 1)` into 100 induction variables spilled to the stack, and `match` / `switch!` ran
+  3 – 9× slower than `JumpTable`. Real interpreters read operands from memory; the bench does.
+
+### 3. Heterogeneous objects (`tests/objects.rs`)
+
+Four shape types, 1 000 000 of each (**4 000 000 objects**); the bench sums their areas. `Shape`
+is a `#[vtable]` trait with `#[batch] fn area`.
 
 ```sh
 cargo test --release --test objects -- --ignored --nocapture
 ```
 
-| way | what it measures | run 1 | run 2 | run 3 | median | ns / item | speed vs `obj` |
+| way | what it measures | run 1 | run 2 | run 3 | median | ns / item | speed |
 |---|---|--:|--:|--:|--:|--:|--:|
-| `enum` | `Vec<enum>` shuffled, `match` per item | 14.53 | 15.00 | 15.03 | **15.00** | 3.75 | 1.25× |
-| `dyn` | `Vec<&dyn Shape>` shuffled | 18.67 | 19.20 | 18.51 | **18.67** | 4.67 | 1.00× |
-| `obj` | `Vec<Obj>` shuffled, generic `sum` through `impl Shape for Obj` | 18.52 | 18.73 | 19.31 | **18.73** | 4.68 | 1.00× |
-| `obj sorted` | ④ the same, sorted by `type_key` | 5.34 | 5.70 | 5.27 | **5.34** | 1.33 | 3.51× |
-| `buckets` | ④ hand-written: one `Vec<T>` per type, a monomorphic loop each | 2.13 | 2.13 | 2.13 | **2.13** | 0.53 | 8.79× |
-| `Buckets batch` | ④ library `Buckets` + generated `ShapeBatch::area` into a buffer, then summed | 2.72 | 2.69 | 2.82 | **2.72** | 0.68 | 6.89× |
-| `Buckets slices` | ④ library `Buckets::slice::<T>()` per type into the generic `sum` | 2.13 | 2.13 | 2.13 | **2.13** | 0.53 | 8.78× |
+| `enum` | `Vec<enum>` shuffled, `match` per item (baseline) | 14.81 | 14.81 | 14.64 | **14.81** | 3.70 | 1.00× |
+| `buckets` | hand-written: one `Vec<T>` per type, a loop each (reference) | 2.13 | 2.16 | 2.13 | **2.13** | 0.53 | 6.95× |
+| `Buckets batch` | `Buckets` + generated `ShapeBatch::area`, results a chunk at a time | 1.70 | 1.63 | 1.57 | **1.63** | 0.41 | 9.09× |
+| `Buckets slices` | `Buckets::slice::<T>()` per type into a generic `sum` | 2.27 | 2.16 | 2.13 | **2.16** | 0.54 | 6.86× |
 
-What the numbers say:
+- **Storing by type** removes the per-object indirect call: one monomorphic loop per type.
+- **The batch call is the fastest**: its results come 128 at a time from a buffer on the stack
+  (`ThisSlice::map_chunks`), and summing each chunk lets the compiler keep several partial sums.
+  The earlier form, one result per value into an output slice, was 2.72 ms: 8 MB written and
+  read back.
+- Shuffled `Obj` / `&dyn` (≈ 4.7 ns per object, a mispredicted call each) and `Obj`s sorted by
+  `type_key` (1.3 ns) were removed from the bench: store by type instead.
 
-- **Shuffled, the indirect branch mispredicts** about 3 times in 4 (four equally likely
-  targets): ≈ 4.7 ns per object for `dyn` and `Obj` alike (generic code calling through the
-  generated `impl Shape for Obj` costs the same as `&dyn`). `enum` + `match` is faster (3.75 ns)
-  but still pays the unpredictable branch.
-- **④ sorting by `type_key`** (done once outside the timed loop) keeps the same calls but in four
-  long runs of one target: the branch predicts, 3.5× faster. Within one type the objects stay in
-  shuffled memory order, so the gain is from prediction, not locality.
-- **④ storing by type** removes the indirect call altogether: each type's values are summed by a
-  monomorphic loop the compiler inlines and vectorises, ≈ 8.8× faster. The library's `Buckets`
-  matches the hand-written version exactly (2.13 ms) when its typed slices go to generic code;
-  the generated batch call `ShapeBatch::area` costs a little more (2.72 ms) because it writes one
-  result per value into a buffer that is then summed in a second pass.
+Filling, 1 000 000 values of the four types (`push_timing`):
 
-Filling (`push_timing`, 1 000 000 values of the four types, best of 7, two runs):
+| way | run 1 | run 2 | run 3 |
+|---|--:|--:|--:|
+| `Buckets::extend` per type | 0.97 | 1.17 | 1.11 |
+| one `Vec<T>` per type by hand | 0.98 | 1.02 | 1.06 |
 
-| way | time |
-|---|--:|
-| `Buckets::push`, types interleaved | 2.40 – 2.57 ms |
-| `Buckets` `extend` per type | 1.01 – 1.06 ms |
-| one `Vec<T>` per type by hand | 1.02 ms |
+`extend` looks the group up once per call, then it is a `Vec` extend. Per-value `push` (a
+`TypeId` lookup each, 2.4 ms) was removed.
 
-`push` finds the value's group by `TypeId` every time (≈ 1.4 ns for the fourth group);
-`extend` finds it once per batch and is as fast as a plain `Vec`.
+### 4. `Split` (`tests/split.rs`)
+
+Spawning and running tiny tasks on the calling thread (the arena alone, no threads), ns per task:
+
+| tasks per split | run 1 | run 2 | run 3 | median |
+|--:|--:|--:|--:|--:|
+| 8 | 3.44 | 3.56 | 3.75 | **3.56** |
+| 64 | 3.50 | 3.35 | 3.28 | **3.35** |
+| 1 000 | 2.55 | 2.25 | 2.29 | **2.29** |
+| 100 000 | 2.38 | 2.36 | 2.16 | **2.36** |
+
+One `Box<dyn FnOnce>` per task, as `Split` used to store them, was 14.2 / 12.8 / 10.2 / 11.0 ns.
 
 ### Choosing
 
 | situation | use |
 |---|---|
 | logic over a trait, type known in some places and not in others | `#[vtable]` + generic functions: monomorphised where known, `Obj` where not |
-| many objects of a few types | `Buckets`: typed slices into generic code, or `#[batch]` methods; sorting `Obj`s by `type_key` if they must stay mixed |
-| small closed set of types, hot loop | `TypeList::dispatch` (or a plain `match`) |
-| opcode stream, nightly available | tail calls through a `JumpTable`, plus superinstructions |
-| open set / plugins, needs a table | `JumpTable` / `FnTable`; cost ≈ `&dyn` |
+| many objects of a few types | `Buckets` (`extend`), then `#[batch]` methods or typed slices |
+| closed set of types picked by a tag / opcode | `switch!` |
+| opcode stream, nightly available | superinstructions + tail calls through a `JumpTable` |
+| open set / plugins, table built at run time | `JumpTable` / `FnTable` |
 
 ## Checks
 

@@ -14,6 +14,7 @@
 //! | [`This`] / [`ThisMut`] | the erased receiver a vtable function gets |
 //! | [`Obj`] / [`ObjMut`] | fat pointer: `(data, &vtable)`, a hand-made `&dyn` |
 //! | [`Virtual`] / [`Thin`] / [`ThinMut`] | vtable pointer stored before the value; one-word handle |
+//! | [`switch!`] | a closed list of types dispatched by position: a literal `match`, handlers inlined |
 //! | [`TypeList`] / [`TypeRow`] / [`types!`] | a compile-time list of types, turned into vtables |
 //! | [`JumpTable`] | dense `[V; N]`, built at compile time; `u8` lookup without bounds check |
 //! | [`Buckets`] (`alloc`) | values stored by type, for batch dispatch; [`ThisSlice`] is a batch receiver |
@@ -76,9 +77,10 @@
 //!
 //! // batch: values stored by type, one indirect call per type (`ShapeBatch` is generated)
 //! let mut b: Buckets<ShapeVtable> = Buckets::new();
-//! b.push(Square(1.0)); b.push(Circle(1.0)); b.push(Square(2.0));
-//! let mut out = vec![0.0; b.len()];
-//! ShapeBatch::scaled(&b, 10.0, &mut out);
+//! b.extend([Square(1.0), Square(2.0)]);
+//! b.extend([Circle(1.0)]);
+//! let mut out = Vec::new();
+//! ShapeBatch::scaled(&b, 10.0, |xs| out.extend_from_slice(xs)); // a chunk at a time
 //! assert_eq!(out, [10.0, 40.0, 30.0]);              // bucket order: squares, then circles
 //! assert_eq!(total(b.slice::<Square>()), 5.0);      // typed access: monomorphised
 //! ```
@@ -98,6 +100,39 @@
 //! signature cannot be in the vtable; give it `where Self: Sized` and a default body (the handles
 //! use the default). Consts need a default too. For a table that is not one-method-per-entry
 //! (functions without receiver, entries from several traits), use `#[derive(FnSet)]`.
+//!
+//! ## `switch!`
+//!
+//! A closed list of types, dispatched by position (an opcode, a tag): the macro writes the
+//! `match` out, and in arm `i` the closure's parameter is `<V as FnSetOf<Ti>>::OF`, a constant,
+//! so every call through it is direct and inlined. The code is what a hand-written `match` on
+//! the opcode gives, as fast; nothing is reached through recursion or a table.
+//!
+//! ```text
+//! switch!(index, V, [T0, T1, ...], Default, |v| body)  // R; any other index runs Default
+//! switch!(index, V, [T0, T1, ...], |v| body)           // Option<R>; any other index: None
+//! ```
+//!
+//! ```
+//! use functable::{FnSet, switch};
+//!
+//! trait Op { fn apply(x: i64) -> i64; }
+//! struct Inc; struct Double; struct Nop;
+//! impl Op for Inc { fn apply(x: i64) -> i64 { x + 1 } }
+//! impl Op for Double { fn apply(x: i64) -> i64 { x * 2 } }
+//! impl Op for Nop { fn apply(x: i64) -> i64 { x } }
+//!
+//! #[derive(Clone, Copy, FnSet)]
+//! #[fnset(Op)]
+//! struct OpFns { apply: fn(i64) -> i64 }
+//!
+//! let mut x = 3;
+//! for op in [0u8, 1, 1, 9] {
+//!     x = switch!(op, OpFns, [Inc, Double], Nop, |v| (v.apply)(x)); // 9: `Nop`
+//! }
+//! assert_eq!(x, 16);
+//! assert_eq!(switch!(2usize, OpFns, [Inc, Double], |v| (v.apply)(1)), None);
+//! ```
 //!
 //! ```compile_fail
 //! #[functable::vtable]
@@ -139,7 +174,7 @@ pub use exec::{Execute, Executor, Split};
 pub use jump::JumpTable;
 pub use list::{Nil, TypeList, TypeRow};
 pub use obj::{Obj, ObjMut};
-pub use functable_macros::{FnSet, vtable};
+pub use functable_macros::{FnSet, switch, vtable};
 pub use set::{Admits, FnSet, FnSetOf, Local, Shared, Threading, Threads};
 #[cfg(feature = "alloc")]
 pub use table::{FnTable, Slot};

@@ -1,16 +1,11 @@
-//! One stack-machine interpreter, dispatched every way the crate allows, plus the three
-//! interpreter techniques built on it:
+//! One stack-machine interpreter, run by the crate's fast ways against a plain `match`:
 //!
 //! | way | how the next handler is reached |
 //! |---|---|
 //! | `match` | Rust `match` on the opcode (the baseline) |
-//! | `jump` | [`JumpTable`] of vtables, indirect call from a central loop |
-//! | `threaded` | program pre-decoded to function pointers, indirect call from a loop |
-//! | `dyn` | `&dyn Trait` per instruction |
-//! | `thin` | one-word [`Thin`] handle per instruction |
-//! | `typelist` | [`TypeList::dispatch`]: the type list unrolled into a `match`, handlers inlined |
-//! | `tail` | every handler jumps straight to the next one with `become` (feature `nightly`) |
-//! | `super+*` | the program first fused into superinstructions, then run by `match` / `jump` |
+//! | `switch` | [`switch!`]: the type list written out as a `match`, every handler a constant, inlined |
+//! | `super+*` | the program first fused into superinstructions, then run by `match` / `switch` |
+//! | `super+tail` | fused, and every handler jumps straight to the next one with `become` through a [`JumpTable`](functable::JumpTable) (feature `nightly`) |
 //!
 //! The ways must agree; `dispatch_timing` (ignored by default) prints how long each takes:
 //! `cargo test --release --features nightly --test dispatch -- --ignored --nocapture`.
@@ -21,7 +16,7 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use functable::{FnSet, FnSetOf, JumpTable, Thin, This, TypeList, TypeRow, Virtual};
+use functable::{FnSet, switch};
 
 struct Vm {
     stack: Vec<i64>,
@@ -99,7 +94,8 @@ struct InsnFns {
     exec: fn(&mut Vm, i64),
 }
 
-/// Opcode = position in this list.
+/// Opcode = position in this list (the `JumpTable` of the tail-call way).
+#[cfg(feature = "nightly")]
 type Isa = functable::types![Push, Add, Mul, Dup, Drop, Halt, PushSqAdd, PushDrop];
 const PUSH: u8 = 0;
 const ADD: u8 = 1;
@@ -109,9 +105,6 @@ const DROP: u8 = 4;
 const HALT: u8 = 5;
 const PUSH_SQ_ADD: u8 = 6;
 const PUSH_DROP: u8 = 7;
-
-const OPS: JumpTable<InsnFns, 256> =
-    JumpTable::from_row(<Isa as TypeRow<InsnFns, 256>>::ROW, <InsnFns as FnSetOf<Halt>>::OF);
 
 fn program(n: usize) -> Vec<(u8, i64)> {
     let mut p = vec![(PUSH, 1)];
@@ -159,75 +152,14 @@ fn run_match(code: &[(u8, i64)], vm: &mut Vm) {
     }
 }
 
-fn run_jump(code: &[(u8, i64)], vm: &mut Vm) {
+/// The type list written out as a `match` by [`switch!`]: every handler a constant, so inlined.
+fn run_switch(code: &[(u8, i64)], vm: &mut Vm) {
     while let Some(&(op, arg)) = code.get(vm.pc) {
         vm.pc += 1;
-        (OPS.byte(op).exec)(vm, arg);
+        switch!(op, InsnFns, [Push, Add, Mul, Dup, Drop, Halt, PushSqAdd, PushDrop], Halt, |v| (v.exec)(vm, arg));
     }
 }
 
-/// Scheme 1: the type list unrolled into a `match`, every handler a constant, so inlined.
-fn run_typelist(code: &[(u8, i64)], vm: &mut Vm) {
-    while let Some(&(op, arg)) = code.get(vm.pc) {
-        vm.pc += 1;
-        if Isa::dispatch(usize::from(op), |v: InsnFns| (v.exec)(vm, arg)).is_none() {
-            <Halt as Insn>::exec(vm, arg);
-        }
-    }
-}
-
-/// Pre-decoded: the program already holds function pointers ("direct threading").
-fn run_threaded(code: &[(InsnFns, i64)], vm: &mut Vm) {
-    while let Some(&(f, arg)) = code.get(vm.pc) {
-        vm.pc += 1;
-        (f.exec)(vm, arg);
-    }
-}
-
-trait DynInsn {
-    fn exec(&self, vm: &mut Vm, arg: i64);
-}
-impl<T: Insn> DynInsn for T {
-    fn exec(&self, vm: &mut Vm, arg: i64) {
-        T::exec(vm, arg);
-    }
-}
-
-fn run_dyn(code: &[(&dyn DynInsn, i64)], vm: &mut Vm) {
-    while let Some(&(f, arg)) = code.get(vm.pc) {
-        vm.pc += 1;
-        f.exec(vm, arg);
-    }
-}
-
-/// Object-style: each instruction is a value carrying its own vptr; the program holds one-word
-/// handles to them.
-#[derive(Clone, Copy)]
-struct ObjFns {
-    exec: fn(This<'_>, &mut Vm),
-}
-impl FnSet for ObjFns {
-    type Threads = functable::Local;
-}
-struct WithArg<T>(i64, core::marker::PhantomData<T>);
-impl<T: Insn> FnSetOf<WithArg<T>> for ObjFns {
-    // SAFETY: only paired with a `WithArg<T>`.
-    const VTABLE: &'static Self = &ObjFns {
-        exec: |this, vm| T::exec(vm, unsafe { this.cast::<WithArg<T>>() }.0),
-    };
-}
-
-fn run_thin(code: &[Thin<'_, ObjFns>], vm: &mut Vm) {
-    while let Some(&h) = code.get(vm.pc) {
-        vm.pc += 1;
-        let (v, this) = h.parts();
-        (v.exec)(this, vm);
-    }
-}
-
-/// Scheme 2: no central loop. Each handler runs its instruction, then looks up the next one
-/// and `become`s it: a guaranteed tail call, so the stack does not grow, and every handler has
-/// its own indirect jump, which the branch predictor learns per predecessor.
 #[cfg(feature = "nightly")]
 #[path = "dispatch/tail.rs"]
 mod tail;
@@ -254,50 +186,16 @@ fn time(name: &str, run: &dyn Fn() -> i64) -> i64 {
 fn all_ways(n: usize, each: &dyn Fn(&str, &dyn Fn() -> i64) -> i64) -> Vec<i64> {
     let code = program(n);
     let fused = fuse(&code);
-    let threaded: Vec<(InsnFns, i64)> = code.iter().map(|&(op, arg)| (*OPS.byte(op), arg)).collect();
-
-    let objs: [&dyn DynInsn; 6] = [&Push, &Add, &Mul, &Dup, &Drop, &Halt];
-    let dyn_code: Vec<(&dyn DynInsn, i64)> =
-        code.iter().map(|&(op, arg)| (objs[usize::from(op)], arg)).collect();
-
-    // Each `Virtual` owns its argument; build them per opcode kind, then hand out handles.
-    let pushes: Vec<Virtual<'_, ObjFns, WithArg<Push>>> = code
-        .iter()
-        .map(|&(_, arg)| Virtual::new(WithArg(arg, core::marker::PhantomData)))
-        .collect();
-    let add = Virtual::<ObjFns, _>::new(WithArg::<Add>(0, core::marker::PhantomData));
-    let mul = Virtual::<ObjFns, _>::new(WithArg::<Mul>(0, core::marker::PhantomData));
-    let dup = Virtual::<ObjFns, _>::new(WithArg::<Dup>(0, core::marker::PhantomData));
-    let drop = Virtual::<ObjFns, _>::new(WithArg::<Drop>(0, core::marker::PhantomData));
-    let halt = Virtual::<ObjFns, _>::new(WithArg::<Halt>(0, core::marker::PhantomData));
-    let thin_code: Vec<Thin<'_, ObjFns>> = code
-        .iter()
-        .enumerate()
-        .map(|(i, &(op, _))| match op {
-            PUSH => pushes[i].thin(),
-            ADD => add.thin(),
-            MUL => mul.thin(),
-            DUP => dup.thin(),
-            DROP => drop.thin(),
-            _ => halt.thin(),
-        })
-        .collect();
 
     #[allow(unused_mut)]
     let mut out = vec![
         each("match", &|| run_with(code.as_slice(), run_match)),
-        each("jump", &|| run_with(code.as_slice(), run_jump)),
-        each("threaded", &|| run_with(threaded.as_slice(), run_threaded)),
-        each("dyn", &|| run_with(dyn_code.as_slice(), run_dyn)),
-        each("thin", &|| run_with(thin_code.as_slice(), run_thin)),
-        each("typelist", &|| run_with(code.as_slice(), run_typelist)),
+        each("switch", &|| run_with(code.as_slice(), run_switch)),
         each("super+match", &|| run_with(fused.as_slice(), run_match)),
-        each("super+jump", &|| run_with(fused.as_slice(), run_jump)),
-        each("super+typelist", &|| run_with(fused.as_slice(), run_typelist)),
+        each("super+switch", &|| run_with(fused.as_slice(), run_switch)),
     ];
     #[cfg(feature = "nightly")]
     {
-        out.push(each("tail", &|| run_with(code.as_slice(), tail::run)));
         out.push(each("super+tail", &|| run_with(fused.as_slice(), tail::run)));
     }
     out

@@ -74,7 +74,7 @@ impl<V: 'static> Drop for Group<V> {
 /// (see [`vtable`](crate::vtable)'s `#[batch]`). Typed access ([`slice`](Self::slice)) hands a
 /// group straight to generic code.
 ///
-/// Order: groups in the order their type was first pushed, values within a group in push order;
+/// Order: groups in the order their type was first added, values within a group in the order added;
 /// [`iter`](Self::iter) and every batch function follow it.
 ///
 /// Types are told apart by [`TypeId`], hence `T: 'static`.
@@ -96,8 +96,8 @@ impl<V: FnSet> Default for Buckets<V> {
     }
 }
 
-/// Adds many values of one type: the group is looked up once, not per value (the fast way to
-/// fill; [`push`](Buckets::push) finds the group every time).
+/// Adds values of one type: the group is looked up once per call, then it is a plain `Vec`
+/// extend. The only way to fill: one value at a time would look the group up per value.
 impl<V, T> Extend<T> for Buckets<V>
 where
     V: FnSetOf<T>,
@@ -126,17 +126,6 @@ impl<V: FnSet> Buckets<V> {
         self.groups.iter().position(|g| g.type_id == id)
     }
 
-    /// Adds `value` to its type's group.
-    pub fn push<T>(&mut self, value: T)
-    where
-        V: FnSetOf<T>,
-        T: Admits<V::Threads> + 'static,
-    {
-        // SAFETY: the group holds `T`s (found or created by `TypeId::of::<T>`).
-        unsafe { self.group_of::<T>().with_vec::<T, _>(|v| v.push(value)) };
-        self.len += 1;
-    }
-
     /// The group of `T`, created if new.
     fn group_of<T>(&mut self) -> &mut Group<V>
     where
@@ -150,7 +139,7 @@ impl<V: FnSet> Buckets<V> {
         &mut self.groups[i]
     }
 
-    /// The values of type `T` (empty if none were pushed).
+    /// The values of type `T` (empty if none were added).
     pub fn slice<T: 'static>(&self) -> &[T] {
         match self.group_index::<T>() {
             // SAFETY: the group holds `len` `T`s, borrowed with `self`.
@@ -162,7 +151,7 @@ impl<V: FnSet> Buckets<V> {
         }
     }
 
-    /// The values of type `T`, mutably (empty if none were pushed).
+    /// The values of type `T`, mutably (empty if none were added).
     pub fn slice_mut<T: 'static>(&mut self) -> &mut [T] {
         match self.group_index::<T>() {
             // SAFETY: the group holds `len` `T`s, borrowed exclusively with `self`.
@@ -230,7 +219,7 @@ impl<V: FnSet> Buckets<V> {
     }
 }
 
-// SAFETY: `Buckets` owns its values: moving it moves them (`T: Send`, checked in `push`), and
+// SAFETY: `Buckets` owns its values: moving it moves them (`T: Send`, checked in `extend`), and
 // `&Buckets` lends `&T` (`T: Sync`). The vtables are shared constants of `fn` pointers.
 unsafe impl<V: FnSet<Threads = Threads<true, SYNC>>, const SYNC: bool> Send for Buckets<V> {}
 // SAFETY: as above.
@@ -244,7 +233,7 @@ pub struct Bucket<'a, V> {
     items: ThisSlice<'a>,
 }
 
-// SAFETY: stands for `&[T]` with `T: Sync` (checked in `Buckets::push`).
+// SAFETY: stands for `&[T]` with `T: Sync` (checked in `Buckets::extend`).
 unsafe impl<V: FnSet<Threads = Threads<SEND, true>>, const SEND: bool> Send for Bucket<'_, V> {}
 // SAFETY: as above.
 unsafe impl<V: FnSet<Threads = Threads<SEND, true>>, const SEND: bool> Sync for Bucket<'_, V> {}
@@ -302,7 +291,7 @@ pub struct BucketMut<'a, V> {
     items: ThisSliceMut<'a>,
 }
 
-// SAFETY: stands for `&mut [T]`: `Send` when `T: Send` (checked in `Buckets::push`).
+// SAFETY: stands for `&mut [T]`: `Send` when `T: Send` (checked in `Buckets::extend`).
 unsafe impl<V: FnSet<Threads = Threads<true, SYNC>>, const SYNC: bool> Send for BucketMut<'_, V> {}
 // SAFETY: `Sync` when `T: Sync`.
 unsafe impl<V: FnSet<Threads = Threads<SEND, true>>, const SEND: bool> Sync for BucketMut<'_, V> {}
@@ -420,9 +409,9 @@ mod tests {
     #[test]
     fn grouped_by_type() {
         let mut b: Buckets<ShapeFns> = Buckets::new();
-        b.push(Square(1.0));
-        b.push(Circle(1.0));
-        b.push(Square(2.0));
+        b.extend([Square(1.0)]);
+        b.extend([Circle(1.0)]);
+        b.extend([Square(2.0)]);
         assert_eq!((b.len(), b.groups().count()), (3, 2));
         assert_eq!(b.slice::<Square>().iter().map(|s| s.0).collect::<Vec<_>>(), [1.0, 2.0]);
         assert_eq!(b.slice::<u8>(), &[] as &[u8]);
@@ -473,11 +462,9 @@ mod tests {
         let drops = Rc::new(Cell::new(0));
         {
             let mut b: Buckets<ShapeFns> = Buckets::new();
-            for _ in 0..100 {
-                b.push(Counted(drops.clone()));
-                b.push(Unit);
-                b.push(String::from("ab"));
-            }
+            b.extend((0..100).map(|_| Counted(drops.clone())));
+            b.extend((0..100).map(|_| Unit));
+            b.extend((0..100).map(|_| String::from("ab")));
             for mut g in b.groups_mut() {
                 (g.vtable().grow_batch)(g.items_mut());
             }
@@ -491,7 +478,7 @@ mod tests {
     #[test]
     fn extend_one_group() {
         let mut b: Buckets<ShapeFns> = Buckets::new();
-        b.push(Square(1.0));
+        b.extend([Square(1.0)]);
         b.extend([2.0, 3.0].map(Circle));
         b.extend((2..4).map(|i| Square(f64::from(i))));
         b.extend(core::iter::empty::<Circle>());
