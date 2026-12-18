@@ -18,6 +18,7 @@ Hand-written function-pointer tables for Rust: vtables, jump tables, keyed regis
 | `JumpTable<V, N>` | dense `[V; N]`, buildable in a `const`; with `N = 256`, `byte(u8)` has no bounds check |
 | `Buckets<V>` (`alloc`) | values stored by type: typed slices for generic code, one indirect call per type for batch calls |
 | `Threads<SEND, SYNC>` | which types a set admits, hence which handles cross threads |
+| `Execute` / `Executor` / `Split` (`alloc`) | the interface executors implement; `Split` stores tasks in an arena, no `Box<dyn>` |
 | `FnTable<K, V>` / `Slot` (`alloc`) | run-time registry (plugins, names read from files); slots are stable for hot paths |
 
 ## `#[vtable]`: one trait, static and dynamic dispatch
@@ -125,6 +126,47 @@ std::thread::scope(|s| {
 });
 assert_eq!(b.slice::<Counter>().iter().map(|c| c.0).sum::<u64>(), 499_500 + 1000);
 ```
+
+## Executors
+
+`Execute` (one task), `Executor` (runs a batch, outputs in task order, `execute_ordered` streams
+them) and `Split` (scope-style `spawn`) are the interface executors implement; the executors
+themselves live elsewhere (e.g. `moremath`'s `ThreadSingle` / `ThreadMulti`). `Split` keeps its
+tasks without `Box<dyn FnOnce>`: every closure is written into one arena next to the others, with
+a monomorphised function pointer to run it (closures aligned above 16 bytes are boxed).
+
+```rust
+use functable::{Execute, Executor, Split};
+
+struct InOrder; // the simplest executor: every task on the calling thread
+impl Executor for InOrder {
+    fn threads(&self) -> usize { 1 }
+    fn execute<'x, 't, E: Execute<'t>>(&'x self, tasks: Vec<E>) -> Vec<E::Output> {
+        tasks.into_iter().map(Execute::execute).collect()
+    }
+}
+
+let mut parts = [0u64; 4];
+InOrder.split(|s: &mut Split<'_>| {
+    for (i, p) in parts.iter_mut().enumerate() {
+        s.spawn(move || *p = i as u64 * 10);
+    }
+});
+assert_eq!(parts, [0, 10, 20, 30]);
+```
+
+Spawning and running tiny tasks on the calling thread, arena vs one `Box<dyn FnOnce>` per task
+(`cargo test --release --test split -- --ignored --nocapture`, best of 7, two runs):
+
+| tasks per split | arena | `Box<dyn FnOnce>` | speed |
+|--:|--:|--:|--:|
+| 8 | 11.8 – 12.1 ns / task | 14.3 – 14.7 ns / task | 1.2× |
+| 64 | 6.8 – 7.1 | 12.2 – 12.8 | 1.8× |
+| 1 000 | 2.9 – 3.0 | 10.0 – 10.2 | 3.4× |
+| 100 000 | 2.9 – 3.0 | 11.4 – 11.6 | 3.9× |
+
+With a few tasks per split the saving (≈ 20 ns per split) is small next to the cost of waking
+threads; it counts when a split hands out hundreds of small tasks.
 
 The sections below are the layers `#[vtable]` is built on.
 

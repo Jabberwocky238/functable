@@ -18,6 +18,7 @@
 //! | [`JumpTable`] | dense `[V; N]`, built at compile time; `u8` lookup without bounds check |
 //! | [`Buckets`] (`alloc`) | values stored by type, for batch dispatch; [`ThisSlice`] is a batch receiver |
 //! | [`Threads`] | which types a set admits, hence which handles cross threads |
+//! | [`Execute`] / [`Executor`] / [`Split`] (`alloc`) | the interface executors implement; `Split` stores its tasks without `Box<dyn>` |
 //! | [`FnTable`] / [`Slot`] (`alloc`) | registry keyed by `K`, with stable slots for hot paths |
 //!
 //! ```
@@ -120,6 +121,8 @@ extern crate alloc;
 
 #[cfg(feature = "alloc")]
 mod buckets;
+#[cfg(feature = "alloc")]
+mod exec;
 mod jump;
 mod list;
 mod obj;
@@ -131,6 +134,8 @@ mod this;
 
 #[cfg(feature = "alloc")]
 pub use buckets::{Bucket, BucketMut, Buckets};
+#[cfg(feature = "alloc")]
+pub use exec::{Execute, Executor, Split};
 pub use jump::JumpTable;
 pub use list::{Nil, TypeList, TypeRow};
 pub use obj::{Obj, ObjMut};

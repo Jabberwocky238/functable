@@ -17,6 +17,7 @@
 | `JumpTable<V, N>` | 稠密 `[V; N]`，可在 `const` 里构造；`N = 256` 时 `byte(u8)` 无边界检查 |
 | `Buckets<V>`（`alloc`） | 按类型存放的值：按类型取切片给泛型代码，批量调用时每种类型一次间接调用 |
 | `Threads<SEND, SYNC>` | 表接纳哪些类型，从而决定哪些句柄能跨线程 |
+| `Execute` / `Executor` / `Split`（`alloc`） | 执行器要实现的接口；`Split` 把任务存在竞技场里，不用 `Box<dyn>` |
 | `FnTable<K, V>` / `Slot`（`alloc`） | 运行期注册表（插件、文件里读到的名字），槽位稳定，热路径按槽位直取 |
 
 ## `#[vtable]`：一个 trait，静态和动态分派都能用
@@ -119,6 +120,45 @@ std::thread::scope(|s| {
 });
 assert_eq!(b.slice::<Counter>().iter().map(|c| c.0).sum::<u64>(), 499_500 + 1000);
 ```
+
+## 执行器
+
+`Execute`（一个任务）、`Executor`（执行一批任务，输出按任务顺序返回，`execute_ordered` 边完成边交付）和 `Split`
+（作用域式 `spawn`）是执行器要实现的接口；执行器本身在别处（如 `moremath` 的 `ThreadSingle` / `ThreadMulti`）。
+`Split` 存任务不用 `Box<dyn FnOnce>`：所有闭包依次写进同一块竞技场内存，每个配一个单态化的函数指针来执行（对齐超过
+16 字节的闭包改为装箱）。
+
+```rust
+use functable::{Execute, Executor, Split};
+
+struct InOrder; // 最简单的执行器：所有任务在调用线程上执行
+impl Executor for InOrder {
+    fn threads(&self) -> usize { 1 }
+    fn execute<'x, 't, E: Execute<'t>>(&'x self, tasks: Vec<E>) -> Vec<E::Output> {
+        tasks.into_iter().map(Execute::execute).collect()
+    }
+}
+
+let mut parts = [0u64; 4];
+InOrder.split(|s: &mut Split<'_>| {
+    for (i, p) in parts.iter_mut().enumerate() {
+        s.spawn(move || *p = i as u64 * 10);
+    }
+});
+assert_eq!(parts, [0, 10, 20, 30]);
+```
+
+在调用线程上 spawn 并执行极小的任务，竞技场对比每任务一个 `Box<dyn FnOnce>`
+（`cargo test --release --test split -- --ignored --nocapture`，7 次取最快，两轮）：
+
+| 每次 split 的任务数 | 竞技场 | `Box<dyn FnOnce>` | 速度 |
+|--:|--:|--:|--:|
+| 8 | 11.8 – 12.1 ns / 个 | 14.3 – 14.7 ns / 个 | 1.2× |
+| 64 | 6.8 – 7.1 | 12.2 – 12.8 | 1.8× |
+| 1 000 | 2.9 – 3.0 | 10.0 – 10.2 | 3.4× |
+| 100 000 | 2.9 – 3.0 | 11.4 – 11.6 | 3.9× |
+
+每次 split 只有几个任务时，省下的时间（每次约 20 ns）相比唤醒线程的开销很小；一次 split 分出成百上千个小任务时才明显。
 
 以下各节是 `#[vtable]` 底下的各层。
 
