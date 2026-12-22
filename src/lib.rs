@@ -202,10 +202,10 @@ pub use table::{FnTable, Slot};
 pub use thin::{Thin, ThinMut, Virtual};
 pub use this::{This, ThisMut, ThisSlice, ThisSliceMut};
 
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "std"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;
 
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "std"))]
 #[doc = include_str!("../README.zh-CN.md")]
 struct ReadmeZhDoctests;

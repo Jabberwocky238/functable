@@ -2,7 +2,7 @@
 name = "functable"
 version = "0.3.2"
 edition = "2024"
-description = "Hand-written vtables, type-list jump tables and keyed function tables (no_std, no dyn, no statics)"
+description = "Run batches of tasks with dependencies on a lock-free thread pool, and choose functions at run time without dyn (no_std)"
 license = "MIT"
 repository = "https://github.com/jabberwocky238/functable"
 readme = "README.md"
