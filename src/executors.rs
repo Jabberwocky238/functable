@@ -140,13 +140,14 @@ mod multi {
     }
 
     impl From<NonZeroUsize> for MultiThreadExecutor {
-        /// Starts `n - 1` pool threads.
+        /// Starts `n - 1` pool threads, or as many as the system allows: with none, the caller of a
+        /// batch runs it alone.
         fn from(n: NonZeroUsize) -> Self {
             let shared = Arc::new(Shared::default());
             let pool = (1..n.get())
-                .map(|_| {
+                .map_while(|_| {
                     let shared = Arc::clone(&shared);
-                    std::thread::Builder::new().stack_size(POOL_STACK).spawn(move || shared.serve()).expect("start a pool thread")
+                    std::thread::Builder::new().stack_size(POOL_STACK).spawn(move || shared.serve()).ok()
                 })
                 .collect();
             Self { shared, pool }
