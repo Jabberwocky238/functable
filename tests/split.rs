@@ -10,24 +10,11 @@
 use std::hint::black_box;
 use std::time::Instant;
 
-use functable::{Execute, Executor, Split};
-
-/// Every task on the calling thread, in order.
-struct InOrder;
-
-impl Executor for InOrder {
-    fn threads(&self) -> usize {
-        1
-    }
-
-    fn execute<'x, 't, E: Execute<'t>>(&'x self, tasks: Vec<E>) -> Vec<E::Output> {
-        tasks.into_iter().map(Execute::execute).collect()
-    }
-}
+use functable::{Executor, SingleThreadExecutor, Split};
 
 /// `out.len()` tasks, each writing its slot; returns the checksum.
 fn arena(out: &mut [u64]) -> u64 {
-    InOrder.split(|s: &mut Split<'_>| {
+    SingleThreadExecutor.split(|s: &mut Split<'_>| {
         for (i, o) in out.iter_mut().enumerate() {
             s.spawn(move || *o = i as u64 * 3);
         }

@@ -20,6 +20,9 @@
 //! | [`Buckets`] (`alloc`) | values stored by type, for batch dispatch; [`ThisSlice`] is a batch receiver |
 //! | [`Threads`] | which types a set admits, hence which handles cross threads |
 //! | [`Execute`]; [`Executor`] / [`Split`] (`alloc`) | the interface executors implement; `Split` stores its tasks without `Box<dyn>` |
+//! | [`Dependency`] / [`BoxExecute`] (`alloc`) | what a task waits for: a place in the batch, or a boxed task of any type |
+//! | [`After`] (`alloc`) | a task plus dependencies: gives a plain closure some |
+//! | [`SingleThreadExecutor`] (`alloc`), `MultiThreadExecutor` (`std`) | the executors: the calling thread, a lock-free thread pool |
 //! | [`FnTable`] / [`Slot`] (`alloc`) | registry keyed by `K`, with stable slots for hot paths |
 //!
 //! ```
@@ -155,9 +158,17 @@
 extern crate alloc;
 
 #[cfg(feature = "alloc")]
+mod after;
+#[cfg(feature = "alloc")]
+mod boxed;
+#[cfg(feature = "alloc")]
 mod buckets;
 #[cfg(feature = "alloc")]
 mod exec;
+#[cfg(feature = "alloc")]
+mod executors;
+#[cfg(feature = "alloc")]
+mod graph;
 mod jump;
 mod list;
 mod obj;
@@ -169,9 +180,17 @@ mod thin;
 mod this;
 
 #[cfg(feature = "alloc")]
+pub use after::After;
+#[cfg(feature = "alloc")]
+pub use boxed::{BoxExecute, Dependency};
+#[cfg(feature = "alloc")]
 pub use buckets::{Bucket, BucketMut, Buckets};
 #[cfg(feature = "alloc")]
 pub use exec::{Executor, Split};
+#[cfg(feature = "std")]
+pub use executors::MultiThreadExecutor;
+#[cfg(feature = "alloc")]
+pub use executors::SingleThreadExecutor;
 pub use jump::JumpTable;
 pub use list::{Nil, TypeList, TypeRow};
 pub use obj::{Obj, ObjMut};

@@ -125,32 +125,81 @@ assert_eq!(b.slice::<Counter>().iter().map(|c| c.0).sum::<u64>(), 499_500 + 1000
 ## 执行器
 
 `Execute`（一个任务）、`Executor`（执行一批任务，输出按任务顺序返回，`execute_ordered` 边完成边交付）和 `Split`
-（作用域式 `spawn`）是执行器要实现的接口；执行器本身在别处（如 `moremath` 的 `ThreadSingle` / `ThreadMulti`）。
+（作用域式 `spawn`）是接口，实现有两个：`SingleThreadExecutor`（全在
+调用线程上，`alloc`）和 `MultiThreadExecutor`（无锁线程池，`std`）。
 `Split` 存任务不用 `Box<dyn FnOnce>`：所有闭包依次写进同一块竞技场内存，每个配一个单态化的函数指针来执行（对齐超过
 16 字节的闭包改为装箱）。
 
 ```rust
-use functable::{Execute, Executor, Split};
+use std::sync::atomic::{AtomicU64, Ordering};
+use functable::{After, Executor, SingleThreadExecutor, Split};
 
-struct InOrder; // 最简单的执行器：所有任务在调用线程上执行
-impl Executor for InOrder {
-    fn threads(&self) -> usize { 1 }
-    fn execute<'x, 't, E: Execute<'t>>(&'x self, tasks: Vec<E>) -> Vec<E::Output> {
-        tasks.into_iter().map(Execute::execute).collect()
+let exec = SingleThreadExecutor; // 或 MultiThreadExecutor::default()，需要 `std` 特性
+
+// 一批任务：输出按任务顺序返回
+let squares = exec.execute((0..4u64).map(|i| move || i * i).collect());
+assert_eq!(squares, [0, 1, 4, 9]);
+
+// 在任务内部使用：把执行器的引用传进去，任务里照样 split / execute
+fn fill(exec: &(impl Executor + Sync), out: &mut [u64]) {
+    if out.len() <= 2 {
+        return out.fill(1);
     }
+    let (a, b) = out.split_at_mut(out.len() / 2);
+    exec.split(|s: &mut Split<'_>| {
+        s.spawn(move || fill(exec, a)); // 子任务，可以继续往下拆
+        s.spawn(move || fill(exec, b));
+    });
 }
+let mut out = [0; 16];
+fill(&exec, &mut out);
+assert_eq!(out, [1; 16]);
 
+// 追加任务：spawn 可以放在循环和条件里，split 的闭包结束后一起交给执行器
 let mut parts = [0u64; 4];
-InOrder.split(|s: &mut Split<'_>| {
+exec.split(|s| {
     for (i, p) in parts.iter_mut().enumerate() {
-        s.spawn(move || *p = i as u64 * 10);
+        if i != 2 {
+            s.spawn(move || *p = i as u64 * 10);
+        }
     }
 });
-assert_eq!(parts, [0, 10, 20, 30]);
+assert_eq!(parts, [0, 10, 0, 30]);
+
+// 带依赖的任务：After 包住任意任务，execute 和 depend 都不用自己写
+let (rate, loads) = (&AtomicU64::new(0), &AtomicU64::new(0));
+const RATE: u64 = 1; // key 代表“加载 rate”这件工作
+let mut tasks: Vec<_> = (1..=3u64).map(|n| After::new(move || n * rate.load(Ordering::Acquire))).collect();
+for t in &mut tasks {
+    // 补充依赖：交给执行器之前随时可以加
+    t.depend_on(RATE, move || {
+        rate.store(7, Ordering::Release);
+        loads.fetch_add(1, Ordering::Relaxed);
+    });
+}
+assert_eq!(exec.execute(tasks), [7, 14, 21]);
+assert_eq!(loads.load(Ordering::Relaxed), 1); // 三个任务都需要它，只加载一次
+
+// 等同一批里的另一个任务：写它在批里的下标；输出仍按任务顺序返回
+let total = &AtomicU64::new(0);
+let mut tasks: Vec<_> = (0..3u64)
+    .map(|i| After::new(move || total.fetch_add(i + 1, Ordering::AcqRel)))
+    .collect();
+tasks[0].wait_for(1);
+tasks[0].wait_for(2);
+assert_eq!(exec.execute(tasks), [5, 0, 2]);
 ```
 
 闭包的前 512 字节放在栈上，条目表就是交给执行器的那个 `Vec`，所以一次普通的 split 只分配一次内存：8 个任务的 split
 每个任务约 3.6 ns，大的 split 约 2.3 ns；每任务一个 `Box<dyn FnOnce>` 则要 11 – 14 ns（见性能测试）。
+
+规则：
+- 执行器只在入口处建一个，按引用一路传下去。任务里调 `execute` / `split`，返回时子任务都已完成。
+- 已经交出去的批次不能再加任务；任务开始执行后也不能再补依赖。这时发现的活，在任务里再 `split` 一次。
+- `depend_on(key, work)` 附上做这件工作的任务，相同的 key 只执行一次；依赖没有输出，结果写到双方都能看到的地方。
+- `wait_for(下标)` 等同一批里的任务。下标越界或成环都会 panic。
+- 要边查边给依赖，或要跳过已经做完的工作（`finished`），自己实现 `Execute`。
+- 依赖由执行器处理，不调用 `depend` 的会忽略依赖；`run_in_order` 是单线程的现成实现。
 
 以下各节是 `#[vtable]` 底下的各层。
 

@@ -29,9 +29,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo test --workspace
+      - run: cargo test --workspace --features std
       - run: cargo build --no-default-features
-      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy --workspace --all-targets --features std -- -D warnings
       # no_std: a target without std at all, with and without `alloc`
       - run: rustup target add thumbv7em-none-eabihf
       - run: cargo build --target thumbv7em-none-eabihf --no-default-features
@@ -43,7 +43,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --workspace
+      - run: cargo test --workspace --features std
 
   test-riscv64:
     name: test (riscv64, qemu)
@@ -58,7 +58,7 @@ jobs:
           targets: riscv64gc-unknown-linux-gnu
       - run: sudo apt-get update && sudo apt-get install -y gcc-riscv64-linux-gnu libc6-dev-riscv64-cross qemu-user
       # doctests need a host-runnable rustdoc; lib and integration tests run under qemu
-      - run: cargo test --workspace --target riscv64gc-unknown-linux-gnu --lib --tests
+      - run: cargo test --workspace --target riscv64gc-unknown-linux-gnu --features std --lib --tests
 
   test-nightly:
     name: test (nightly, miri)
@@ -68,8 +68,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - run: cargo test --workspace --features nightly
-      - run: cargo miri test --lib --test derive --test vtable --test split
+      - run: cargo test --workspace --features nightly,std
+      - run: cargo miri test --features std --lib --test derive --test vtable --test split --test batch --test depend --test parallel
 
   publish:
     needs: [test, test-aarch64, test-riscv64, test-nightly]

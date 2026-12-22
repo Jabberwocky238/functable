@@ -1,6 +1,6 @@
 [package]
 name = "functable"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Hand-written vtables, type-list jump tables and keyed function tables (no_std, no dyn, no statics)"
 license = "MIT"
@@ -9,6 +9,9 @@ readme = "README.md"
 categories = ["no-std", "rust-patterns", "data-structures"]
 keywords = ["vtable", "function-pointer", "dispatch", "jump-table", "no-std"]
 exclude = ["/.github"]
+
+[package.metadata.docs.rs]
+features = ["std"]
 
 [workspace]
 members = ["macros"]
@@ -20,6 +23,8 @@ functable-macros = { path = "macros", version = "=0.3.1" }
 default = ["alloc"]
 # `FnTable` (keyed registry: BTreeMap + Vec).
 alloc = []
+# `MultiThreadExecutor`: a pool of OS threads.
+std = ["alloc"]
 # Nightly-only tests: guaranteed tail calls (`become`) in tests/dispatch.rs.
 nightly = []
 

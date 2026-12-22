@@ -115,6 +115,27 @@ impl<'a, V: FnSet> Thin<'a, V> {
     pub fn parts(self) -> (&'a V, This<'a>) {
         (self.vtable(), self.this())
     }
+
+    /// The handle as a plain pointer, to keep where a lifetime cannot be written (an
+    /// `AtomicPtr` in a table shared by threads); [`from_raw`](Self::from_raw) turns it back.
+    #[inline]
+    pub fn into_raw(self) -> NonNull<()> {
+        self.value
+    }
+
+    /// The handle [`into_raw`](Self::into_raw) gave, borrowed for `'a` again.
+    ///
+    /// # Safety
+    /// `raw` must come from `into_raw` of a `Thin<'_, V>` with this same `V`, and its
+    /// [`Virtual`] must stay alive, not moved nor exclusively borrowed, for `'a`. Across threads,
+    /// `V::Threads` must allow what sending the `Thin` itself would need.
+    #[inline]
+    pub unsafe fn from_raw(raw: NonNull<()>) -> Self {
+        Self {
+            value: raw,
+            _borrow: PhantomData,
+        }
+    }
 }
 
 // SAFETY: `Thin` stands for `&T` with `T: Sync` (checked in `Virtual::new`).

@@ -131,34 +131,87 @@ assert_eq!(b.slice::<Counter>().iter().map(|c| c.0).sum::<u64>(), 499_500 + 1000
 ## Executors
 
 `Execute` (one task), `Executor` (runs a batch, outputs in task order, `execute_ordered` streams
-them) and `Split` (scope-style `spawn`) are the interface executors implement; the executors
-themselves live elsewhere (e.g. `moremath`'s `ThreadSingle` / `ThreadMulti`). `Split` keeps its
+them) and `Split` (scope-style `spawn`) are the interface. Two executors implement it:
+`SingleThreadExecutor` (the calling thread, `alloc`) and `MultiThreadExecutor` (a lock-free thread
+pool, `std`). `Split` keeps its
 tasks without `Box<dyn FnOnce>`: every closure is written into one arena next to the others, with
 a monomorphised function pointer to run it (closures aligned above 16 bytes are boxed).
 
 ```rust
-use functable::{Execute, Executor, Split};
+use std::sync::atomic::{AtomicU64, Ordering};
+use functable::{After, Executor, SingleThreadExecutor, Split};
 
-struct InOrder; // the simplest executor: every task on the calling thread
-impl Executor for InOrder {
-    fn threads(&self) -> usize { 1 }
-    fn execute<'x, 't, E: Execute<'t>>(&'x self, tasks: Vec<E>) -> Vec<E::Output> {
-        tasks.into_iter().map(Execute::execute).collect()
+let exec = SingleThreadExecutor; // or MultiThreadExecutor::default(), with the feature `std`
+
+// A batch: outputs in task order
+let squares = exec.execute((0..4u64).map(|i| move || i * i).collect());
+assert_eq!(squares, [0, 1, 4, 9]);
+
+// Inside a task: pass the executor by reference, and split / execute there as anywhere
+fn fill(exec: &(impl Executor + Sync), out: &mut [u64]) {
+    if out.len() <= 2 {
+        return out.fill(1);
     }
+    let (a, b) = out.split_at_mut(out.len() / 2);
+    exec.split(|s: &mut Split<'_>| {
+        s.spawn(move || fill(exec, a)); // a subtask, free to split further
+        s.spawn(move || fill(exec, b));
+    });
 }
+let mut out = [0; 16];
+fill(&exec, &mut out);
+assert_eq!(out, [1; 16]);
 
+// Adding tasks: spawn in loops and branches; all go to the executor once the closure returns
 let mut parts = [0u64; 4];
-InOrder.split(|s: &mut Split<'_>| {
+exec.split(|s| {
     for (i, p) in parts.iter_mut().enumerate() {
-        s.spawn(move || *p = i as u64 * 10);
+        if i != 2 {
+            s.spawn(move || *p = i as u64 * 10);
+        }
     }
 });
-assert_eq!(parts, [0, 10, 20, 30]);
+assert_eq!(parts, [0, 10, 0, 30]);
+
+// A task with dependencies: After wraps any task; no execute or depend to write
+let (rate, loads) = (&AtomicU64::new(0), &AtomicU64::new(0));
+const RATE: u64 = 1; // the key stands for the work "load rate"
+let mut tasks: Vec<_> = (1..=3u64).map(|n| After::new(move || n * rate.load(Ordering::Acquire))).collect();
+for t in &mut tasks {
+    // add a dependency, any time before the batch is handed over
+    t.depend_on(RATE, move || {
+        rate.store(7, Ordering::Release);
+        loads.fetch_add(1, Ordering::Relaxed);
+    });
+}
+assert_eq!(exec.execute(tasks), [7, 14, 21]);
+assert_eq!(loads.load(Ordering::Relaxed), 1); // needed by three tasks, loaded once
+
+// Waiting for another task of the batch: name its place; outputs stay in task order
+let total = &AtomicU64::new(0);
+let mut tasks: Vec<_> = (0..3u64)
+    .map(|i| After::new(move || total.fetch_add(i + 1, Ordering::AcqRel)))
+    .collect();
+tasks[0].wait_for(1);
+tasks[0].wait_for(2);
+assert_eq!(exec.execute(tasks), [5, 0, 2]);
 ```
 
 The first 512 bytes of closures stay on the stack, and the list of entries is the very `Vec`
 handed to the executor, so a typical split allocates once: ≈ 3.6 ns per task for a split of 8,
 2.3 ns for large ones, against 11 – 14 ns with one `Box<dyn FnOnce>` per task (see Benchmarks).
+
+Rules:
+- Create one executor at the entry point and pass it down by reference. In a task, `execute` /
+  `split` return once the subtasks are done.
+- A batch handed over takes no more tasks, a running task no more dependencies: `split` again in
+  the task for work found there.
+- `depend_on(key, work)` brings the task that does the work; equal keys run once. A dependency has no
+  output: it leaves its result where both sides can see it.
+- `wait_for(place)` waits for a task of the same batch. A place the batch lacks and a cycle panic.
+- To work out dependencies on demand, or skip work already done (`finished`), implement `Execute`.
+- Dependencies are the executor's job; one that never calls `depend` ignores them.
+  `run_in_order` is a ready one for a single thread.
 
 The sections below are the layers `#[vtable]` is built on.
 

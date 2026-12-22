@@ -1,9 +1,10 @@
 //! Independent work: an [`Execute`] is one task, an [`Executor`] runs a batch of them and hands
 //! back their outputs in task order; [`Executor::split`] hands out tasks scope-style.
 //!
-//! Only the interface lives here: executors implement it elsewhere (a calling-thread one, a
-//! thread pool, ...). [`Split`] stores its tasks without `Box<dyn FnOnce>`: every closure is
-//! written into one arena next to the others, with a monomorphised function pointer to run it.
+//! This is the interface; [`SingleThreadExecutor`](crate::SingleThreadExecutor) and
+//! `MultiThreadExecutor` (`std`) implement it. [`Split`] stores its tasks without
+//! `Box<dyn FnOnce>`: every closure is written into one arena next to the others, with a
+//! monomorphised function pointer to run it.
 //!
 //! Two lifetimes, unrelated to each other:
 //!
@@ -253,32 +254,19 @@ impl<'a> Execute<'a> for TaskRef<'a> {
 #[cfg(test)]
 mod tests {
     use super::{Executor, Split};
-    use crate::Execute;
+    use crate::SingleThreadExecutor;
     use alloc::rc::Rc;
     use alloc::vec::Vec;
     use core::cell::Cell;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Every task on the calling thread, in order.
-    struct InOrder;
-
-    impl Executor for InOrder {
-        fn threads(&self) -> usize {
-            1
-        }
-
-        fn execute<'x, 't, E: Execute<'t>>(&'x self, tasks: Vec<E>) -> Vec<E::Output> {
-            tasks.into_iter().map(Execute::execute).collect()
-        }
-    }
-
     #[test]
     fn execute_in_order() {
         let base = 10;
-        let out = InOrder.execute((0..4).map(|i| move || base + i).collect());
+        let out = SingleThreadExecutor.execute((0..4).map(|i| move || base + i).collect());
         assert_eq!(out, [10, 11, 12, 13]);
         let mut seen = Vec::new();
-        InOrder.execute_ordered((0..3).map(|i| move || i * i).collect(), |x| seen.push(x));
+        SingleThreadExecutor.execute_ordered((0..3).map(|i| move || i * i).collect(), |x| seen.push(x));
         assert_eq!(seen, [0, 1, 4]);
     }
 
@@ -290,7 +278,7 @@ mod tests {
         let hits = AtomicUsize::new(0);
         let mut parts = [0u64; 3];
         let wide = Wide(5);
-        InOrder.split(|s: &mut Split<'_>| {
+        SingleThreadExecutor.split(|s: &mut Split<'_>| {
             let [a, b, c] = &mut parts;
             s.spawn(|| *a = 1);
             s.spawn(|| ()); // zero-sized
