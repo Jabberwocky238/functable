@@ -1,12 +1,16 @@
-//! A pool the system does not give all its threads. Each case runs in a process of its own, whose address space is limited: a pool thread takes 256 MiB of
+//! A pool the system does not give all its threads. Each case runs in a process of its own, whose address space is limited: a pool thread takes 4 MiB of
 //! it for its stack.
 #![cfg(all(feature = "std", target_os = "linux", not(miri)))]
+#![allow(dropping_copy_types)] // numbers nobody needs
 
 use core::num::NonZeroUsize;
+use core::sync::atomic::{AtomicU64, Ordering};
 use functable::{Executor, MultiThreadExecutor};
 use std::process::Command;
 
 const ASKED: usize = 1000;
+/// Stack of a pool thread.
+const STACK: usize = 4 << 20;
 /// Set in the limited process.
 const LIMITED: &str = "FUNCTABLE_TEST_LIMITED";
 
@@ -26,21 +30,25 @@ fn limited(name: &str, kib: usize) -> bool {
     false
 }
 
-/// Flat, nested and delivered in order: every task is done, whoever does it.
+/// Flat and nested: every task is done, whoever does it.
 fn works(x: &MultiThreadExecutor) {
-    let squares = |n: u64| (0..n).map(|i| move || i * i).collect::<Vec<_>>();
-    let want: Vec<u64> = (0..5000).map(|i| i * i).collect();
-    assert_eq!(x.execute(squares(5000)), want);
-    let mut got = Vec::new();
-    x.execute_ordered(squares(5000), |v| got.push(v));
-    assert_eq!(got, want);
-    let nested: Vec<_> = (0..64).map(|_| move || x.execute(squares(100)).iter().sum::<u64>()).collect();
-    assert_eq!(x.execute(nested), [want[..100].iter().sum::<u64>(); 64]);
+    let sum = AtomicU64::new(0);
+    let add = |n| {
+        x.scope(|e| {
+            for i in 0..n {
+                let sum = &sum;
+                e.execute(move || drop(sum.fetch_add(i, Ordering::Relaxed)), None);
+            }
+        });
+    };
+    add(5000);
+    x.scope(|e| (0..64).for_each(|_| drop(e.execute(|| add(100), None))));
+    assert_eq!(sum.into_inner(), 4999 * 5000 / 2 + 64 * 99 * 50);
 }
 
 #[test]
 fn a_pool_does_with_the_threads_there_are() {
-    if limited("a_pool_does_with_the_threads_there_are", 4 << 20) {
+    if limited("a_pool_does_with_the_threads_there_are", 1 << 20) {
         let x = MultiThreadExecutor::from(NonZeroUsize::new(ASKED).unwrap());
         assert!((2..ASKED).contains(&x.threads()), "{} threads", x.threads());
         works(&x);
@@ -50,7 +58,14 @@ fn a_pool_does_with_the_threads_there_are() {
 #[test]
 fn without_any_thread_the_caller_does_it_all() {
     if limited("without_any_thread_the_caller_does_it_all", 200 << 10) {
+        // Reserves what is left, never touched, until not even one stack fits.
+        let full: Vec<Vec<u8>> = core::iter::from_fn(|| {
+            let mut v = Vec::new();
+            v.try_reserve_exact(STACK).ok().map(|()| v)
+        })
+        .collect();
         let x = MultiThreadExecutor::from(NonZeroUsize::new(ASKED).unwrap());
+        drop(full);
         assert_eq!(x.threads(), 1);
         works(&x);
     }

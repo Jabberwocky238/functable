@@ -1,6 +1,6 @@
 [package]
 name = "functable"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 description = "Run batches of tasks with dependencies on a lock-free thread pool, and choose functions at run time without dyn (no_std)"
 license = "MIT"
@@ -23,7 +23,7 @@ functable-macros = { path = "macros", version = "=0.3.1" }
 default = ["alloc"]
 # `FnTable` (keyed registry: BTreeMap + Vec).
 alloc = []
-# `MultiThreadExecutor`: a pool of OS threads.
+# The executors, with a pool of OS threads.
 std = ["alloc"]
 # Nightly-only tests: guaranteed tail calls (`become`) in tests/dispatch.rs.
 nightly = []

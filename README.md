@@ -10,44 +10,49 @@ License: [MIT](LICENSE).
 
 ```toml
 [dependencies]
-functable = { version = "0.3", features = ["std"] }
+functable = { version = "0.4", features = ["std"] }
 ```
 
 ## Running tasks
 
-### 1. Run a batch
+### 1. Run different jobs, borrowing local variables
 
 ```rust
 use functable::{Executor, MultiThreadExecutor};
 
 let exec = MultiThreadExecutor::default(); // one worker per CPU
-let squares = exec.execute((0..4).map(|i| move || i * i).collect());
-assert_eq!(squares, [0, 1, 4, 9]); // in the order the tasks went in
-```
-
-Any closure or function without arguments is a task. Create one executor and pass it around;
-`SingleThreadExecutor` has the same methods and runs everything on the calling thread.
-
-### 2. Different jobs, borrowing local variables
-
-```rust
-use functable::{Executor, MultiThreadExecutor};
-
-let exec = MultiThreadExecutor::default();
 let (mut evens, mut total) = (Vec::<i32>::new(), 0);
 let data = [1, 2, 3, 4];
 
-exec.split(|s| {
-    s.spawn(|| evens.extend(data.iter().filter(|x| *x % 2 == 0)));
-    s.spawn(|| total = data.iter().sum());
+exec.scope(|e| {
+    e.execute(|| evens.extend(data.iter().filter(|x| *x % 2 == 0)), None);
+    e.execute(|| total = data.iter().sum(), None);
 }); // both are done here
 
 assert_eq!(evens, [2, 4]);
 assert_eq!(total, 10);
 ```
 
-`spawn` only records a task; the batch starts when the closure returns, so call it in loops and
-branches as you like.
+Any closure without arguments is a task; the second argument says what it waits for (examples 5 to
+7). Tasks may start at once. Create one executor and pass it around; `SingleThreadExecutor` has the
+same methods and runs everything on the calling thread. For a single task there is
+`exec.execute(task)`.
+
+### 2. Collect results
+
+```rust
+use functable::{Executor, MultiThreadExecutor};
+
+let mut squares = [0; 4];
+MultiThreadExecutor::default().scope(|e| {
+    for (i, out) in squares.iter_mut().enumerate() {
+        e.execute(move || *out = i * i, None); // each writes its own place
+    }
+});
+assert_eq!(squares, [0, 1, 4, 9]);
+```
+
+Tasks return nothing: they write to what they borrow.
 
 ### 3. Split work from inside a task
 
@@ -61,9 +66,9 @@ fn sort(exec: &MultiThreadExecutor, xs: &mut [u32]) {
     let mid = xs.len() / 2;
     xs.select_nth_unstable(mid); // the lower half to the left
     let (low, high) = xs.split_at_mut(mid);
-    exec.split(|s| {
-        s.spawn(|| sort(exec, low));
-        s.spawn(|| sort(exec, high));
+    exec.scope(|e| {
+        e.execute(|| sort(exec, low), None);
+        e.execute(|| sort(exec, high), None);
     });
 }
 
@@ -72,54 +77,108 @@ sort(&MultiThreadExecutor::default(), &mut xs);
 assert!(xs.is_sorted());
 ```
 
-A thread that waits for its subtasks runs other tasks meanwhile, so nesting never blocks a worker.
+A thread that waits for a scope runs tasks of that scope only, so its stack holds nothing else.
 Stop splitting in time: a task should take at least a few microseconds.
 
-### 4. One task after another
-
-```rust
-use std::sync::Mutex;
-use functable::{After, Executor, MultiThreadExecutor};
-
-let log = Mutex::new(Vec::new());
-let step = |name| After::new({ let log = &log; move || log.lock().unwrap().push(name) });
-
-let mut tasks = vec![step("serve"), step("cook"), step("shop")];
-tasks[0].wait_for(1); // serve after cook (task 1)
-tasks[1].wait_for(2); // cook after shop (task 2)
-
-MultiThreadExecutor::default().execute(tasks);
-assert_eq!(*log.lock().unwrap(), ["shop", "cook", "serve"]);
-```
-
-Tasks that do not wait for each other still run in parallel. Tasks that wait in a circle are an
-error (a panic), not a hang.
-
-### 5. Several tasks need the same preparation
+### 4. Add tasks while running
 
 ```rust
 use std::sync::atomic::{AtomicU64, Ordering};
-use functable::{After, Executor, MultiThreadExecutor};
+use functable::{Executor, MultiThreadExecutor, Scope};
 
-let rate = AtomicU64::new(0);
-const LOAD_RATE: u64 = 1; // names the work; any number you like
+struct Tree { children: Vec<Vec<usize>>, seen: AtomicU64 }
 
-let mut prices: Vec<_> = [10, 20, 30]
-    .map(|amount| After::new({ let rate = &rate; move || amount * rate.load(Ordering::Acquire) }))
-    .into();
-for p in &mut prices {
-    p.depend_on(LOAD_RATE, || rate.store(7, Ordering::Release)); // three tasks ask, it runs once
+fn visit<'s>(e: &'s Scope<'s, '_>, tree: &'s Tree, node: usize) {
+    tree.seen.fetch_or(1 << node, Ordering::Relaxed);
+    for &child in &tree.children[node] {
+        e.execute(move || visit(e, tree, child), None); // may start at once, on any thread
+    }
 }
-assert_eq!(MultiThreadExecutor::default().execute(prices), [70, 140, 210]);
+
+let tree = Tree { children: vec![vec![1, 2], vec![3], vec![], vec![4], vec![]], seen: AtomicU64::new(0) };
+MultiThreadExecutor::default().scope(|e| visit(e, &tree, 0)); // returns once nothing is left
+assert_eq!(tree.seen.into_inner(), 0b11111);
 ```
 
-The preparation can have dependencies too: pass another `After`. To work dependencies out from
-your own data, or skip work already done, implement
-[`Execute`](https://docs.rs/functable/latest/functable/trait.Execute.html) for your own type.
+Nobody waits for the tasks they added, so it goes as deep as you like without using up the stack.
+Prefer this to example 3 when the results need not come back to the task that split.
+
+### 5. One task after others
+
+```rust
+use std::sync::atomic::{AtomicU64, Ordering};
+use functable::{Executor, MultiThreadExecutor};
+
+let (rate, sum) = (AtomicU64::new(0), AtomicU64::new(0));
+
+MultiThreadExecutor::default().scope(|e| {
+    let load = e.execute(|| rate.store(7, Ordering::Relaxed), None);
+    let prices: Vec<u32> = [10, 20, 30]
+        .map(|n| {
+            let (rate, sum) = (&rate, &sum);
+            // all three wait for `load`, not for each other
+            e.execute(move || { sum.fetch_add(n * rate.load(Ordering::Relaxed), Ordering::Relaxed); }, Some(vec![load]))
+        })
+        .into();
+    e.execute(|| assert_eq!(sum.load(Ordering::Relaxed), 420), Some(prices)); // and this for all three
+});
+```
+
+`execute` gives the number of the task, for later ones to wait for, as many as you like. Numbers
+exist only for tasks already added, so tasks cannot wait in a circle.
+
+### 6. Many tasks at once
+
+```rust
+use std::sync::atomic::{AtomicU64, Ordering};
+use functable::{Executor, ExecBatch, MultiThreadExecutor};
+
+let n = AtomicU64::new(0);
+let add = |by| { let n = &n; move || { n.fetch_add(by, Ordering::Relaxed); } };
+
+MultiThreadExecutor::default().scope(|e| {
+    let first = e.execute(add(1), None);
+
+    let mut batch = ExecBatch::new();
+    let a = batch.add(add(10), None);
+    batch.add(add(100), Some(vec![a, first])); // for one of the batch, and one of the scope
+
+    let ids = e.execute(batch, Some(vec![first])); // all of the batch waits for this too
+    e.execute(|| assert_eq!(n.load(Ordering::Relaxed), 111), Some(vec![ids, ids + 1])); // the numbers follow each other
+});
+```
+
+A batch is filled without touching anything the threads share, and enters in one go. That pays off
+for many small tasks that wait for nothing; with dependencies inside it can be slower than adding
+one by one, as nothing runs before all are there.
+
+### 7. Tasks that must not run at the same time
+
+```rust
+use std::sync::atomic::{AtomicU64, Ordering};
+use functable::{Executor, MultiThreadExecutor};
+
+let balance = AtomicU64::new(0);
+
+MultiThreadExecutor::default().scope(|e| {
+    let mut last: Option<u32> = None;
+    for n in [1, 20, 300] {
+        let balance = &balance;
+        let add = move || {
+            let old = balance.load(Ordering::Relaxed); // no other task touches it now
+            balance.store(old + n, Ordering::Relaxed);
+        };
+        last = Some(e.execute(add, last.map(|id| vec![id])));
+    }
+});
+assert_eq!(balance.into_inner(), 321);
+```
+
+Let each wait for the one before. A scope holds up to 2 billion tasks.
 
 ## Choosing the function at run time
 
-### 6. Look a function up by name
+### 8. Look a function up by name
 
 ```rust
 use functable::FnTable;
@@ -133,7 +192,7 @@ assert_eq!(ops[mul](6, 7), 42);     // then call by position
 assert!(ops.get("div").is_none());
 ```
 
-### 7. Different types in one list
+### 9. Different types in one list
 
 ```rust
 use functable::{vtable, Obj};
@@ -156,7 +215,7 @@ assert_eq!(total(&[Square(1.0), Square(2.0)]), 5.0);  // one type: chosen at com
 
 The same `total` serves both. With `&[&dyn Shape]` the second call would lose the inlining too.
 
-### 8. Many objects of a few types, in parallel
+### 10. Many objects of a few types, in parallel
 
 ```rust
 use functable::{vtable, Buckets, Executor, MultiThreadExecutor};
@@ -175,13 +234,13 @@ let mut world: Buckets<BodyVtable> = Buckets::new();
 world.extend((0..5000).map(|_| Ball { y: 100.0, v: 0.0 }));
 world.extend((0..5000).map(|_| Cloud { x: 0.0 }));
 
-MultiThreadExecutor::default().split(|s| {
+MultiThreadExecutor::default().scope(|e| {
     for group in world.groups_mut() {           // objects are stored by type
         for mut chunk in group.chunks_mut(1024) {
-            s.spawn(move || {
+            e.execute(move || {
                 let fns = chunk.vtable();
                 (fns.step_batch)(chunk.items_mut(), 0.5); // one call for up to 1024 objects
-            });
+            }, None);
         }
     }
 });
@@ -189,7 +248,7 @@ assert!(world.slice::<Ball>().iter().all(|b| b.y == 97.5));
 assert!(world.slice::<Cloud>().iter().all(|c| c.x == 0.5));
 ```
 
-### 9. A small interpreter
+### 11. A small interpreter
 
 ```rust
 use functable::{switch, FnSet};
@@ -220,10 +279,11 @@ This compiles to the `match` you would write by hand, with the handlers inlined.
 
 On an Apple M5 Max (18 threads):
 
-- 10 000 tasks of about 0.5 µs: 3.5× faster on the pool than on one thread; 6.6× in layers of 100
-  that wait for each other.
-- Empty tasks are **slower** on the pool (about 160 ns each against 6): make tasks bigger.
-- Dependencies cost 10 – 35 ns per task.
+- 30 000 tasks of about 0.45 µs: 7.3× faster on 16 threads than on one; 8× in layers of 100 that
+  wait for each other.
+- An empty task costs 5 ns on one thread, 8 – 14 ns on many, and no allocation if its closure has at
+  most 48 bytes. Larger ones are boxed, about 100 ns on many threads.
+- A task that waits for another costs 10 – 50 ns more.
 - Four million objects stored by type: 9× faster than a shuffled `Vec<enum>`.
 
 Where the time goes, all benchmarks and three platforms: [docs/performance.md](docs/performance.md).
@@ -233,5 +293,5 @@ Where the time goes, all benchmarks and three platforms: [docs/performance.md](d
 | features | what you get |
 |---|---|
 | `std` | everything, with the thread pool |
-| default (`alloc`) | everything except `MultiThreadExecutor` |
-| `default-features = false` | what examples 7 and 9 use; the crate allocates nothing |
+| default (`alloc`) | everything except the executors |
+| `default-features = false` | what examples 9 and 11 use; the crate allocates nothing |

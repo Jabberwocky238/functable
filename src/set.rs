@@ -15,7 +15,7 @@
 /// | `name: fn(ThisMut<'_>, A..) -> R` | `T::name(&mut T, a..)` |
 /// | `name: fn(A..) -> R` | `T::name(a..)` |
 /// | `#[fnset(method = m)]` | as above, calling `T::m` |
-/// | `#[fnset(const = C)]` | `|| T::C` |
+/// | `#[fnset(const = C)]` | `\|\| T::C` |
 /// | `#[fnset(with = expr)]` | `expr` (may name `T`) |
 ///
 /// ```

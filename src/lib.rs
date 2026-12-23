@@ -19,10 +19,9 @@
 //! | [`JumpTable`] | dense `[V; N]`, built at compile time; `u8` lookup without bounds check |
 //! | [`Buckets`] (`alloc`) | values stored by type, for batch dispatch; [`ThisSlice`] is a batch receiver |
 //! | [`Threads`] | which types a set admits, hence which handles cross threads |
-//! | [`Execute`]; [`Executor`] / [`Split`] (`alloc`) | the interface executors implement; `Split` stores its tasks without `Box<dyn>` |
-//! | [`Dependency`] / [`BoxExecute`] (`alloc`) | what a task waits for: a place in the batch, or a boxed task of any type |
-//! | [`After`] (`alloc`) | a task plus dependencies: gives a plain closure some |
-//! | [`SingleThreadExecutor`] (`alloc`), `MultiThreadExecutor` (`std`) | the executors: the calling thread, a lock-free thread pool |
+//! | [`Executable`] | a task: any closure |
+//! | `Executor` / `Scope` / `ExecBatch` (`std`) | runs tasks: one, as many as a closure and the tasks themselves add, or many that enter at once |
+//! | `SingleThreadExecutor`, `MultiThreadExecutor` (`std`) | the executors: the calling thread, a lock-free thread pool |
 //! | [`FnTable`] / [`Slot`] (`alloc`) | registry keyed by `K`, with stable slots for hot paths |
 //!
 //! ```
@@ -157,18 +156,18 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
-#[cfg(feature = "alloc")]
-mod after;
-#[cfg(feature = "alloc")]
-mod boxed;
+#[cfg(feature = "std")]
+mod batch;
 #[cfg(feature = "alloc")]
 mod buckets;
-#[cfg(feature = "alloc")]
+#[cfg(feature = "std")]
+mod blocks;
+#[cfg(feature = "std")]
+mod board;
+#[cfg(feature = "std")]
 mod exec;
-#[cfg(feature = "alloc")]
-mod executors;
-#[cfg(feature = "alloc")]
-mod graph;
+#[cfg(feature = "std")]
+mod scope;
 mod jump;
 mod list;
 mod obj;
@@ -179,24 +178,20 @@ mod task;
 mod thin;
 mod this;
 
-#[cfg(feature = "alloc")]
-pub use after::After;
-#[cfg(feature = "alloc")]
-pub use boxed::{BoxExecute, Dependency};
+#[cfg(feature = "std")]
+pub use batch::ExecBatch;
 #[cfg(feature = "alloc")]
 pub use buckets::{Bucket, BucketMut, Buckets};
-#[cfg(feature = "alloc")]
-pub use exec::{Executor, Split};
 #[cfg(feature = "std")]
-pub use executors::MultiThreadExecutor;
-#[cfg(feature = "alloc")]
-pub use executors::SingleThreadExecutor;
+pub use exec::{Executor, MultiThreadExecutor, SingleThreadExecutor};
+#[cfg(feature = "std")]
+pub use scope::Scope;
 pub use jump::JumpTable;
 pub use list::{Nil, TypeList, TypeRow};
 pub use obj::{Obj, ObjMut};
 pub use functable_macros::{FnSet, switch, vtable};
 pub use set::{Admits, FnSet, FnSetOf, Local, Shared, Threading, Threads};
-pub use task::Execute;
+pub use task::Executable;
 #[cfg(feature = "alloc")]
 pub use table::{FnTable, Slot};
 pub use thin::{Thin, ThinMut, Virtual};

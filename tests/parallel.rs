@@ -1,360 +1,134 @@
+//! What tasks cost on the pool, by the number of threads.
+//! `cargo test --release --features std --test parallel -- --ignored --nocapture --test-threads=1`
 #![cfg(feature = "std")]
+// Ratios only; numbers nobody needs.
+#![allow(clippy::cast_precision_loss, dropping_copy_types)]
 
 use core::num::NonZeroUsize;
-use core::sync::atomic::{AtomicUsize, Ordering};
-use functable::{After, Executor, MultiThreadExecutor, SingleThreadExecutor};
+use functable::{ExecBatch, Executor, MultiThreadExecutor, Scope};
+use std::hint::black_box;
+use std::time::Instant;
 
-/// Miri has one CPU by default, which would leave the pool without threads.
-fn pool() -> MultiThreadExecutor {
-    NonZeroUsize::new(4).map_or_else(MultiThreadExecutor::default, MultiThreadExecutor::from)
+fn pools() -> impl Iterator<Item = MultiThreadExecutor> {
+    let cpus = std::thread::available_parallelism().unwrap().get();
+    [1, 2, 4, 8, 16, 32, 64].into_iter().filter(move |&n| n <= cpus).map(|n| MultiThreadExecutor::from(NonZeroUsize::new(n).unwrap()))
 }
 
-#[test]
-fn outputs_in_task_order() {
-    let x = pool();
-    let tasks: Vec<_> = (0..1000u64).map(|i| move || i * i).collect();
-    assert_eq!(x.execute(tasks), (0..1000u64).map(|i| i * i).collect::<Vec<_>>());
-}
-
-#[test]
-fn nested_calls_split_further() {
-    let x = pool();
-    let outer: Vec<_> = (0..16u64)
-        .map(|i| {
-            let x = &x;
-            move || x.execute((0..64u64).map(|j| move || i * 100 + j).collect::<Vec<_>>()).iter().sum::<u64>()
-        })
-        .collect();
-    let want: Vec<u64> = (0..16u64).map(|i| (0..64u64).map(|j| i * 100 + j).sum()).collect();
-    assert_eq!(x.execute(outer), want);
-}
-
-#[test]
-fn tasks_borrow_from_the_caller() {
-    let x = pool();
-    let data: Vec<u32> = (0..10_000).collect();
-    let seen = AtomicUsize::new(0);
-    let tasks: Vec<_> = data
-        .chunks(100)
-        .map(|c| {
-            let seen = &seen;
-            move || {
-                seen.fetch_add(c.len(), Ordering::Relaxed);
-                c.iter().map(|v| u64::from(*v)).sum::<u64>()
-            }
-        })
-        .collect();
-    let total: u64 = x.execute(tasks).into_iter().sum();
-    assert_eq!(total, (0..10_000u64).sum());
-    assert_eq!(seen.into_inner(), 10_000);
-}
-
-#[test]
-fn a_task_panic_reaches_the_caller() {
-    let x = pool();
-    let tasks: Vec<Box<dyn FnOnce() -> u32 + Send>> = (0..8u32).map(|i| Box::new(move || if i == 5 { panic!("five") } else { i }) as Box<dyn FnOnce() -> u32 + Send>).collect();
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| x.execute(tasks)));
-    assert_eq!(*r.unwrap_err().downcast::<&str>().unwrap(), "five");
-    // The pool still works after.
-    assert_eq!(x.execute(vec![|| 1, || 2]), vec![1, 2]);
-}
-
-#[test]
-fn single_and_multi_agree() {
-    let tasks = || (0..100u32).map(|i| move || i.wrapping_mul(2_654_435_761)).collect::<Vec<_>>();
-    assert_eq!(SingleThreadExecutor.execute(tasks()), pool().execute(tasks()));
-}
-
-#[test]
-fn ordered_streams_in_task_order() {
-    let x = pool();
-    // Early tasks are slow, so later ones finish first; the callback still sees task order.
-    let tasks: Vec<_> = (0..200u64)
-        .map(|i| {
-            move || {
-                if i % 50 == 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                i * 3
-            }
-        })
-        .collect();
-    let mut seen = Vec::new();
-    x.execute_ordered(tasks, |o| seen.push(o));
-    assert_eq!(seen, (0..200u64).map(|i| i * 3).collect::<Vec<_>>());
-}
-
-#[test]
-fn ordered_delivers_before_the_batch_ends() {
-    use std::sync::atomic::AtomicBool;
-    let x = pool();
-    // The last task waits until the callback has seen the first output: only streaming finishes.
-    // Not on the caller's thread, which runs the callback and may take this task itself.
-    let caller = std::thread::current().id();
-    let first_seen = AtomicBool::new(false);
-    let tasks: Vec<Box<dyn FnOnce() -> u32 + Send + '_>> = (0..4u32)
-        .map(|i| {
-            let first_seen = &first_seen;
-            Box::new(move || {
-                if i == 3 && std::thread::current().id() != caller {
-                    let start = std::time::Instant::now();
-                    while !first_seen.load(Ordering::Acquire) {
-                        assert!(start.elapsed() < std::time::Duration::from_secs(10), "callback never ran before the batch ended");
-                        std::thread::sleep(std::time::Duration::from_micros(100));
-                    }
-                }
-                i
-            }) as Box<dyn FnOnce() -> u32 + Send + '_>
-        })
-        .collect();
-    let mut seen = Vec::new();
-    x.execute_ordered(tasks, |o| {
-        first_seen.store(true, Ordering::Release);
-        seen.push(o);
-    });
-    assert_eq!(seen, [0, 1, 2, 3]);
-}
-
-#[test]
-fn ordered_with_subtasks() {
-    let x = pool();
-    let outer: Vec<_> = (0..16u64)
-        .map(|i| {
-            let x = &x;
-            move || x.execute((0..64u64).map(|j| move || i * 100 + j).collect::<Vec<_>>()).iter().sum::<u64>()
-        })
-        .collect();
-    let mut seen = Vec::new();
-    x.execute_ordered(outer, |o| seen.push(o));
-    assert_eq!(seen, (0..16u64).map(|i| (0..64u64).map(|j| i * 100 + j).sum()).collect::<Vec<u64>>());
-}
-
-#[test]
-fn ordered_panic_stops_and_reaches_the_caller() {
-    let x = pool();
-    let tasks: Vec<Box<dyn FnOnce() -> u32 + Send>> = (0..8u32).map(|i| Box::new(move || if i == 5 { panic!("five") } else { i }) as Box<dyn FnOnce() -> u32 + Send>).collect();
-    let mut seen = Vec::new();
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| x.execute_ordered(tasks, |o| seen.push(o))));
-    assert_eq!(*r.unwrap_err().downcast::<&str>().unwrap(), "five");
-    assert_eq!(seen, [0, 1, 2, 3, 4]);
-    assert_eq!(x.execute(vec![|| 1, || 2]), vec![1, 2]);
-}
-
-#[test]
-fn ordered_single_matches() {
-    let mut a = Vec::new();
-    SingleThreadExecutor.execute_ordered((0..10u32).map(|i| move || i + 1).collect::<Vec<_>>(), |o| a.push(o));
-    assert_eq!(a, (1..=10).collect::<Vec<_>>());
-}
-
-/// Many callers with short batches: places in the table are given back and taken again while other
-/// threads still look at them, and there are more batches than places.
-#[test]
-fn places_in_the_table_are_reused_under_load() {
-    const CALLERS: usize = if cfg!(miri) { 3 } else { 80 };
-    const ROUNDS: u64 = if cfg!(miri) { 10 } else { 500 };
-    let x = pool();
-    std::thread::scope(|s| {
-        for c in 0..CALLERS as u64 {
-            let x = &x;
-            s.spawn(move || {
-                for r in 0..ROUNDS {
-                    // On this thread's stack and gone right after the call.
-                    let data: Vec<u64> = (0..2 + r % 5).map(|i| c * 1_000_000 + r * 10 + i).collect();
-                    let ran = AtomicUsize::new(0);
-                    let tasks: Vec<_> = data
-                        .iter()
-                        .map(|v| {
-                            let ran = &ran;
-                            move || {
-                                ran.fetch_add(1, Ordering::Relaxed);
-                                Box::new(*v)
-                            }
-                        })
-                        .collect();
-                    if r % 2 == 0 {
-                        assert_eq!(x.execute(tasks).into_iter().map(|b| *b).collect::<Vec<_>>(), data);
-                    } else {
-                        let mut seen = Vec::new();
-                        x.execute_ordered(tasks, |b| seen.push(*b));
-                        assert_eq!(seen, data);
-                    }
-                    assert_eq!(ran.into_inner(), data.len(), "each task runs once");
-                }
-            });
-        }
-    });
-}
-
-/// A panic is its own caller's, whoever ran the task.
-#[test]
-fn panics_under_load_reach_only_their_caller() {
-    const CALLERS: usize = if cfg!(miri) { 2 } else { 16 };
-    const ROUNDS: usize = if cfg!(miri) { 4 } else { 50 };
-    let x = pool();
-    std::thread::scope(|s| {
-        for c in 0..CALLERS {
-            let x = &x;
-            s.spawn(move || {
-                for _ in 0..ROUNDS {
-                    let tasks: Vec<_> = (0..4).map(|i| move || if c % 2 == 0 && i == 2 { std::panic::panic_any(c) } else { i }).collect();
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| x.execute(tasks))) {
-                        Ok(got) => assert_eq!((c % 2, got), (1, vec![0, 1, 2, 3])),
-                        Err(p) => assert_eq!((c % 2, p.downcast_ref::<usize>()), (0, Some(&c))),
-                    }
-                }
-            });
-        }
-    });
-}
-
-/// Task `i` of a pseudo-random graph waits for a few earlier or later places, by a shuffled rank.
-fn waits(n: usize, i: usize, seed: usize) -> impl Iterator<Item = usize> {
-    // Places reversed for odd seeds: dependencies point forward as well as backward.
-    let flip = move |at: usize| if seed % 2 == 1 { n - 1 - at } else { at };
-    let rank = flip(i);
-    (0..rank.min(3)).map(move |k| flip((rank * 7 + k * 13 + seed * 31) % rank))
-}
-
-/// Every task sees all it waits for done, and runs once.
-#[test]
-fn dependencies_are_done_first() {
-    let x = pool();
-    let (n, seeds) = if cfg!(miri) { (12, 4) } else { (300, 200) };
-    for seed in 0..seeds {
-        let runs: Vec<AtomicUsize> = (0..n).map(|_| AtomicUsize::new(0)).collect();
-        let mut tasks: Vec<_> = (0..n)
-            .map(|i| {
-                let runs = &runs;
-                After::new(move || {
-                    assert!(waits(n, i, seed).all(|w| runs[w].load(Ordering::Relaxed) == 1), "{i} ran too early");
-                    runs[i].fetch_add(1, Ordering::Relaxed);
-                    i
-                })
-            })
-            .collect();
-        for (i, t) in tasks.iter_mut().enumerate() {
-            for w in waits(n, i, seed) {
-                t.wait_for(w);
-            }
-        }
-        if seed % 4 < 2 {
-            assert!(x.execute(tasks).into_iter().eq(0..n));
-        } else {
-            let mut seen = Vec::new();
-            x.execute_ordered(tasks, |o| seen.push(o));
-            assert!(seen.into_iter().eq(0..n));
-        }
-        assert!(runs.iter().all(|r| r.load(Ordering::Relaxed) == 1));
-    }
-}
-
-/// Work brought by many tasks runs once, before all of them; so does the work it brings.
-#[test]
-fn brought_work_runs_once_and_first() {
-    let x = pool();
-    let (inner, outer) = (&AtomicUsize::new(0), &AtomicUsize::new(0));
-    let mut tasks: Vec<_> = (0..50).map(|_| After::new(|| outer.load(Ordering::Relaxed))).collect();
-    for t in &mut tasks {
-        let mut work = After::new(|| {
-            assert_eq!(inner.load(Ordering::Relaxed), 1);
-            outer.fetch_add(1, Ordering::Relaxed);
+/// The best of 5, per task, with so many callers at once.
+fn time(callers: usize, tasks: usize, call: impl Fn() + Sync) -> f64 {
+    let best = (0..5).map(|_| {
+        let t = Instant::now();
+        std::thread::scope(|s| {
+            (1..callers).for_each(|_| drop(s.spawn(&call)));
+            call();
         });
-        work.depend_on(2, || {
-            inner.fetch_add(1, Ordering::Relaxed);
-        });
-        t.depend_on(1, work);
-    }
-    assert_eq!(x.execute(tasks), [1; 50]);
-    assert_eq!(inner.load(Ordering::Relaxed), 1);
+        t.elapsed().as_nanos()
+    });
+    best.min().unwrap() as f64 / (callers * tasks) as f64
 }
 
-/// What waits for a task that panicked, even through others, does not run; the rest does.
-#[test]
-fn waiters_of_a_panic_do_not_run() {
-    let x = pool();
-    for ordered in [false, true] {
-        let ran = AtomicUsize::new(0);
-        let mut tasks: Vec<_> = (0..5usize)
-            .map(|i| {
-                let ran = &ran;
-                After::new(move || {
-                    ran.fetch_add(1 << i, Ordering::Relaxed);
-                    assert!(i != 1, "one");
-                })
-            })
-            .collect();
-        tasks[1].wait_for(0);
-        tasks[2].wait_for(1);
-        tasks[3].wait_for(2);
-        tasks[3].wait_for(4);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if ordered { x.execute_ordered(tasks, |()| ()) } else { x.execute(tasks).clear() }
-        }));
-        assert_eq!(*r.unwrap_err().downcast::<&str>().unwrap(), "one");
-        assert_eq!(ran.into_inner(), 0b10011);
-    }
+fn work(n: u32) {
+    black_box((0..n).fold(1u64, |a, i| black_box(a ^ u64::from(i))));
 }
 
-/// A cycle is an error, not a hang; whatever is not in it runs.
-#[test]
-fn a_cycle_panics() {
-    let x = pool();
-    for ordered in [false, true] {
-        for cycle in [&[vec![1], vec![0], vec![]][..], &[vec![], vec![1], vec![]], &[vec![1], vec![2], vec![0]]] {
-            let ran = AtomicUsize::new(0);
-            let mut tasks: Vec<_> = cycle.iter().map(|_| After::new(|| {
-                ran.fetch_add(1, Ordering::Relaxed);
-            })).collect();
-            for (t, waits) in tasks.iter_mut().zip(cycle) {
-                for &w in waits {
-                    t.wait_for(w);
-                }
-            }
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if ordered { x.execute_ordered(tasks, |()| ()) } else { x.execute(tasks).clear() }
-            }));
-            assert!(r.unwrap_err().downcast::<String>().unwrap().contains("in a cycle"));
-            assert_eq!(ran.into_inner(), cycle.iter().filter(|w| w.is_empty()).count());
-        }
-    }
-    assert_eq!(x.execute(vec![|| 1, || 2]), [1, 2]);
-}
-
-/// Per task: the pool against one thread, for tiny tasks and for tasks of about 2 µs.
-/// `cargo test --release --features std --test parallel -- --ignored --nocapture`
+/// 30 000 tasks, empty or of about 0.5 µs.
 #[test]
 #[ignore = "timing; run with --release -- --ignored --nocapture"]
-#[allow(clippy::cast_precision_loss)] // ratios only
 fn pool_timing() {
-    const N: usize = 10_000;
-    fn time(x: &impl Executor, work: u32, shape: &str) -> f64 {
-        let best = (0..7).map(|_| {
-            let t = std::time::Instant::now();
-            for _ in 0..5 {
-                let task = move || (0..work).fold(1u64, |a, i| std::hint::black_box(a ^ u64::from(i)));
-                let mut tasks: Vec<_> = (0..N).map(|_| After::new(task)).collect();
-                for (i, t) in tasks.iter_mut().enumerate().skip(1) {
-                    match shape {
-                        "chain" => t.wait_for(i - 1),
-                        "tree" => t.wait_for((i - 1) / 2),
-                        "layers of 100" if i >= 100 => t.wait_for(i - 100),
-                        "same work" => t.depend_on(0, || ()),
-                        _ => {}
-                    }
-                }
-                std::hint::black_box(x.execute(tasks));
-            }
-            t.elapsed().as_nanos()
-        });
-        best.min().unwrap() as f64 / (5 * N) as f64
+    const N: u32 = 30_000;
+    let pools: Vec<_> = pools().collect();
+    print!("ns / task{:>18}", "      threads:");
+    for x in &pools {
+        print!("{:>8}", x.threads());
     }
-    let pool = MultiThreadExecutor::default();
-    println!("{} threads, ns / task", pool.threads());
-    for work in [0, 2_000] {
-        for shape in ["free", "same work", "tree", "layers of 100", "chain"] {
-            let (one, many) = (time(&SingleThreadExecutor, work, shape), time(&pool, work, shape));
-            println!("work {work:>4}  {shape:<14} one thread {one:>7.1}   pool {many:>7.1}   {:>5.1}x", one / many);
+    println!();
+    for (size, callers, batched) in [(0, 1, false), (0, 1, true), (2_000, 1, false), (2_000, 1, true), (2_000, 8, false), (2_000, 8, true)] {
+        for shape in ["free", "tree", "layers of 100", "chain"] {
+            print!("work {size:>5} x{callers} {shape:<14}{}", if batched { "batch" } else { "each " });
+            for x in &pools {
+                let ns = time(callers, N as usize, || {
+                    x.scope(|e| {
+                        let mut batch = ExecBatch::new();
+                        let mut ids = Vec::with_capacity(N as usize);
+                        for i in 0..N {
+                            let on = match shape {
+                                "chain" => i.checked_sub(1),
+                                "tree" => i.checked_sub(1).map(|i| i / 2),
+                                "layers of 100" => i.checked_sub(100),
+                                _ => None,
+                            };
+                            let depend = on.map(|on| vec![ids[on as usize]]);
+                            ids.push(if batched { batch.add(move || work(size), depend) } else { e.execute(move || work(size), depend) });
+                        }
+                        e.execute(batch, None);
+                    });
+                });
+                print!("{ns:>8.1}");
+            }
+            println!();
         }
+    }
+}
+
+/// A binary tree of 2^13 leaves of about 0.5 µs, per leaf: a scope at each level, by one caller and
+/// by 8 at once; and the same tree in one scope, with tasks that add tasks.
+#[test]
+#[ignore = "timing; run with --release -- --ignored --nocapture"]
+fn nested_timing() {
+    const DEPTH: u32 = 13;
+    fn split(x: &MultiThreadExecutor, depth: u32) {
+        if depth == 0 {
+            return work(2_000);
+        }
+        x.scope(|e| (0..2).for_each(|_| drop(e.execute(move || split(x, depth - 1), None))));
+    }
+    fn grow<'s>(e: &'s Scope<'s, '_>, depth: u32) {
+        if depth == 0 {
+            return work(2_000);
+        }
+        (0..2).for_each(|_| drop(e.execute(move || grow(e, depth - 1), None)));
+    }
+    println!("ns / leaf   nested   nested x8   growing");
+    for x in pools() {
+        let leaves = 1 << DEPTH;
+        let nested = [1, 8].map(|callers| time(callers, leaves, || split(&x, DEPTH)));
+        let growing = time(1, leaves, || x.scope(|e| grow(e, DEPTH)));
+        println!("threads {:>3} {:>8.1} {:>8.1} {growing:>8.1}", x.threads(), nested[0], nested[1]);
+    }
+}
+
+/// Scopes of a few empty tasks.
+#[test]
+#[ignore = "timing; run with --release -- --ignored --nocapture"]
+fn small_timing() {
+    println!("ns / task, tasks per scope: 1      8     64    1000");
+    for x in pools() {
+        print!("threads {:>3}                ", x.threads());
+        for n in [1, 8, 64, 1000] {
+            let reps = 20_000 / n;
+            print!("{:>7.1}", time(1, n * reps, || (0..reps).for_each(|_| x.scope(|e| (0..n).for_each(|i| drop(e.execute(move || drop(black_box(i)), None)))))));
+        }
+        println!();
+    }
+}
+
+/// 30 000 empty tasks that own so many words.
+#[test]
+#[ignore = "timing; run with --release -- --ignored --nocapture"]
+fn closure_timing() {
+    fn of<const WORDS: usize>(x: &MultiThreadExecutor) -> f64 {
+        const N: usize = 30_000;
+        time(1, N, || {
+            x.scope(|e| {
+                for i in 0..N as u64 {
+                    let owned = [i; WORDS];
+                    e.execute(move || drop(black_box(owned)), None);
+                }
+            });
+        })
+    }
+    println!("ns / task, bytes per closure: 8     24     48     64    256");
+    for x in pools() {
+        println!("threads {:>3}               {:>7.1}{:>7.1}{:>7.1}{:>7.1}{:>7.1}", x.threads(), of::<1>(&x), of::<3>(&x), of::<6>(&x), of::<8>(&x), of::<32>(&x));
     }
 }

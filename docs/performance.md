@@ -102,13 +102,28 @@ by type.
   the fourth group, 2.4 ms in all); without a global table it cannot be O(1), so that path was
   removed.
 
-### 6. Allocations: `Split`
+### 6. Tasks: one table, no locks
 
-`Split` stores closures of any types without one `Box<dyn FnOnce>` each: the first 512 bytes go
-into an array inside `Split` (on the stack), each entry is `(pointer, one fn pointer that runs
-or drops the closure)`, and that entry `Vec` is the very one handed to the executor (offsets
-turned into addresses in place). A split of 8 tasks allocates once instead of 3 – 9 times:
-3.6 ns per task instead of 14.
+An executor has one table of tasks, in blocks of 64. An entry is 64 bytes, a cache line of its own:
+
+| bytes | |
+|---|---|
+| 0 – 7 | state: done, failed, how many tasks it waits for, who waits for it |
+| 8 – 15 | the function that runs it: a one-function `FnSet`, by value |
+| 16 – 63 | the closure itself, up to 48 bytes, else a box of it |
+
+- **Adding a task allocates nothing** if its closure fits: it is written straight into the entry,
+  and run there. Blocks stay with the executor and serve one scope after the other.
+- **Finding work is a bitmap**: a block has a word with a bit for each task that may run. Offering
+  a task sets its bit, taking it clears the bit; whoever cleared it has it.
+- **One shared counter per add**: tasks added. Threads count what they finished once per block they
+  worked through, and the scope is over when both numbers agree.
+- **Waiting is a list through the table**: each task has a link of its own for the first task it
+  waits for. Finishing a task walks its list and counts down. One of those that become free runs
+  at once on the same thread, so a chain never changes threads.
+- **One signal at a time**: whoever offers a task wakes a thread only if one sleeps and none is on
+  its way. Whoever goes to sleep announces it, then looks once more; no fences besides the atomic
+  operations that are needed anyway.
 
 ### Pitfalls met on the way
 
@@ -240,18 +255,46 @@ Filling, 1 000 000 values of the four types (`push_timing`):
 `extend` looks the group up once per call, then it is a `Vec` extend. Per-value `push` (a
 `TypeId` lookup each, 2.4 ms) was removed.
 
-### 4. `Split` (`tests/split.rs`)
+### 4. Tasks (`tests/parallel.rs`)
 
-Spawning and running tiny tasks on the calling thread (the arena alone, no threads), ns per task:
+functable 0.4.0; best of 5, median of the runs. The Xeon is a Platinum 8269CY (2.5 GHz, Linux), a
+shared machine, with the threads kept on one of its two sockets: across sockets the times double
+at random. Its numbers are good to about 10 %.
 
-| tasks per split | run 1 | run 2 | run 3 | median |
-|--:|--:|--:|--:|--:|
-| 8 | 3.44 | 3.56 | 3.75 | **3.56** |
-| 64 | 3.50 | 3.35 | 3.28 | **3.35** |
-| 1 000 | 2.55 | 2.25 | 2.29 | **2.29** |
-| 100 000 | 2.38 | 2.36 | 2.16 | **2.36** |
+Empty tasks, ns per task, by tasks per scope. This is the price of a task and of a scope:
 
-One `Box<dyn FnOnce>` per task, as `Split` used to store them, was 14.2 / 12.8 / 10.2 / 11.0 ns.
+| | 1 | 8 | 64 | 1 000 |
+|---|--:|--:|--:|--:|
+| M5 Max, 1 thread | 14.8 | 5.7 | 4.6 | 4.8 |
+| 4 | 35.4 | 16.4 | 18.3 | 25.3 |
+| 16 | 37.1 | 17.1 | 17.8 | 28.2 |
+| Xeon, 1 thread | 133 | 43 | 32 | 36 |
+| 4 | 255 | 81 | 102 | 63 |
+| 16 | 252 | 94 | 111 | 87 |
+
+30 000 empty tasks in a scope, ns per task, by the size of the closure. Above 48 bytes it is boxed;
+with several threads one allocates and another frees, which is most likely what costs:
+
+| | 8 B | 24 B | 48 B | 64 B | 256 B |
+|---|--:|--:|--:|--:|--:|
+| M5 Max, 1 thread | 5.7 | 5.9 | 6.1 | 22.6 | 23.1 |
+| 8 | 9.2 | 8.9 | 8.7 | 105 | 105 |
+| Xeon, 1 thread | 47 | 46 | 42 | 93 | 210 |
+| 4 | 39 | 46 | 42 | 340 | 746 |
+| 16 | 63 | 52 | 59 | 345 | 860 |
+
+30 000 tasks of about 0.45 µs, ns per task (M5 Max), by threads:
+
+|  | 1 | 2 | 4 | 8 | 16 |
+|---|--:|--:|--:|--:|--:|
+| independent | 455 | 270 | 134 | 85 | 62 |
+| a tree: each waits for its parent | 484 | 281 | 142 | 90 | 65 |
+| layers of 100 | 489 | 260 | 133 | 83 | 61 |
+| a chain | 482 | 465 | 464 | 465 | 464 |
+
+`ExecBatch` is worth it for independent tasks added by a thread others wait for. With dependencies
+inside, tasks added one by one are faster (a tree on 16 threads: 65 ns against 80), as they start
+while the rest is still being added.
 
 ### 5. Three platforms: x86_64, aarch64, riscv64
 
@@ -265,7 +308,7 @@ timings say nothing about hardware).
 | target | `x86_64-unknown-linux-gnu`, cross-built and linked against the machine's glibc | `aarch64-apple-darwin` (native) | `riscv64gc-unknown-linux-musl`, static |
 | tests | all pass | all pass | all pass (including `become` tail calls) |
 
-Medians of 3 rounds, best of 7 each, in ms (ns per task for `Split`):
+Medians of 3 rounds, best of 7 each, in ms:
 
 | bench | way | x86_64 | aarch64 |
 |---|---|--:|--:|
@@ -286,10 +329,6 @@ Medians of 3 rounds, best of 7 each, in ms (ns per task for `Split`):
 | | `Buckets` slices | 2.57 | 2.16 |
 | filling (1M) | `Buckets::extend` | 0.65 | 1.11 |
 | | `Vec` per type, `push` | 1.39 | ≈ 1.0 |
-| `Split`, ns / task | 8 tasks | 5.22 | 3.56 |
-| | 64 | 3.59 | 3.35 |
-| | 1 000 | 2.53 | 2.29 |
-| | 100 000 | 12.00 | 2.36 |
 
 What LLVM emits on each (from `--emit=asm` of the same benches):
 
@@ -315,11 +354,8 @@ Where the platforms differ:
 - **Tail calls**: fastest on aarch64, 14 % slower than `super+switch` on x86_64.
 - **Random targets**: the `JumpTable` loop is the shortest code and is a few % ahead on both;
   the misprediction dominates.
-- **Allocation is the platform's**: with musl's allocator (`x86_64-unknown-linux-musl`) a split
-  of 1 000 tasks took 14.8 ns / task and `extend` 2.4 ms; with glibc 2.5 ns and 0.65 ms. glibc
-  hands blocks above its mmap threshold straight to the kernel, so the 100 000-task split
-  (≈ 3 MB of entries and closures per round) pays page faults: 12 ns / task, against 2.4 on
-  macOS.
+- **Allocation is the platform's**: with musl's allocator (`x86_64-unknown-linux-musl`) `extend`
+  took 2.4 ms, with glibc 0.65 ms.
 - **riscv64gc has no vector unit in its baseline**: the batch loop is scalar unless the target
   enables `v`.
 

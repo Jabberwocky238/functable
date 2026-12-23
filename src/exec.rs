@@ -1,324 +1,110 @@
-//! Independent work: an [`Execute`] is one task, an [`Executor`] runs a batch of them and hands
-//! back their outputs in task order; [`Executor::split`] hands out tasks scope-style.
-//!
-//! This is the interface; [`SingleThreadExecutor`](crate::SingleThreadExecutor) and
-//! `MultiThreadExecutor` (`std`) implement it. [`Split`] stores its tasks without
-//! `Box<dyn FnOnce>`: every closure is written into one arena next to the others, with a
-//! monomorphised function pointer to run it.
-//!
-//! Two lifetimes, unrelated to each other:
-//!
-//! * `'t`, the tasks': what a task borrows lives for `'t`, and so does its output, at least
-//!   (`Output: 't`): the output may be kept as long as anything the task borrowed.
-//! * `'x`, the executor's borrow in [`Executor::execute`]: only for the call. Nothing returned
-//!   borrows from the executor, so the outputs outlive it if `'t` does.
+//! [`Executor`], the interface, and the two executors.
 
-use alloc::boxed::Box;
+extern crate std;
+
+use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::marker::PhantomData;
+use core::num::NonZeroUsize;
+use std::thread::JoinHandle;
 
-use crate::Execute;
-use core::mem::{MaybeUninit, align_of, size_of};
+use crate::board::Board;
+use crate::{Executable, Scope};
 
-/// Runs tasks; the outputs come back in the order the tasks went in.
+/// Runs tasks.
 pub trait Executor {
     /// How many tasks it may run at once.
     fn threads(&self) -> usize;
 
-    /// Runs `tasks`, borrowing the executor for `'x` only: the outputs are the tasks' (`'t`),
-    /// not the executor's.
-    fn execute<'x, 't, E: Execute<'t>>(&'x self, tasks: Vec<E>) -> Vec<E::Output>;
-
-    /// Runs `tasks` and streams their outputs: each goes to `each`, on the calling thread, in task
-    /// order, as soon as it and every earlier one are done: no waiting for the whole batch, no
-    /// `Vec` of outputs. Tasks may call the executor again (subtasks) as with
-    /// [`execute`](Executor::execute).
+    /// Calls `f` with a [`Scope`] to add tasks to, by [`Scope::execute`]. They may start at once,
+    /// and may borrow anything that outlives this call: it returns once all of them are done, and
+    /// those they added.
     ///
-    /// The default collects with [`execute`](Executor::execute) first; executors override it to
-    /// stream.
-    fn execute_ordered<'x, 't, E: Execute<'t>, F: FnMut(E::Output)>(&'x self, tasks: Vec<E>, each: F) {
-        self.execute(tasks).into_iter().for_each(each);
-    }
-
-    /// Splits work, as a scope does: `f` hands tasks to [`Split::spawn`]; they may borrow anything
-    /// that outlives the call (`'t`), and all of them are done when `split` returns. The tasks go
-    /// to the executor as one batch, so any idle thread takes them; a task may `split` again, and
-    /// its own tasks are taken the same way.
+    /// A thread that waits here runs tasks of this scope only, so nothing else piles up on its
+    /// stack.
     ///
-    /// If a task panics, the executor decides what happens to the others; a task that is never
-    /// run is leaked (not dropped).
-    fn split<'t, F: FnOnce(&mut Split<'t>)>(&self, f: F) {
-        let mut s = Split { tasks: TaskArena::new() };
-        f(&mut s);
-        if !s.tasks.is_empty() {
-            let tasks = s.tasks.take();
-            self.execute(tasks);
-        }
+    /// # Panics
+    /// With the first panic a task raised, or that of `f`, once all tasks are done. Tasks that
+    /// waited for one that panicked are dropped, not run.
+    fn scope<'t, R>(&self, f: impl for<'s> FnOnce(&'s Scope<'s, 't>) -> R) -> R;
+
+    /// Runs one task, or one [`ExecBatch`](crate::ExecBatch), and gives its number. Done when it
+    /// returns; to go on meanwhile, add the task to a [`scope`](Executor::scope).
+    fn execute<'t>(&self, task: impl Executable + 't) -> u32 {
+        // Nothing is there yet to depend on.
+        self.scope(|s: &Scope<'_, 't>| s.execute(task, None))
     }
 }
 
-/// The tasks one [`Executor::split`] hands out.
-pub struct Split<'t> {
-    tasks: TaskArena<'t>,
-}
+/// Runs each task on the calling thread, at the end of the scope.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SingleThreadExecutor;
 
-impl<'t> Split<'t> {
-    /// Adds a task: it runs on whichever thread is idle, before `split` returns.
+impl Executor for SingleThreadExecutor {
     #[inline]
-    pub fn spawn(&mut self, task: impl FnOnce() + Send + 't) {
-        self.tasks.push(task);
+    fn threads(&self) -> usize {
+        1
     }
 
-    /// How many tasks are spawned so far.
+    fn scope<'t, R>(&self, f: impl for<'s> FnOnce(&'s Scope<'s, 't>) -> R) -> R {
+        Scope::run(&Board::new(0), f)
+    }
+}
+
+/// A thread pool. `n` workers: `n - 1` pool threads, started once, and whichever thread calls.
+/// Lock-free: threads find tasks in one table of bitmaps, and sleep while there are none.
+pub struct MultiThreadExecutor {
+    board: Arc<Board>,
+    pool: Vec<JoinHandle<()>>,
+}
+
+/// Stack of a pool thread: 4 MiB, and no more. A task that recurses deeply keeps its own work
+/// stack on the heap, or adds tasks instead.
+const POOL_STACK: usize = 4 << 20;
+
+impl Default for MultiThreadExecutor {
+    /// The configured worker count: `FUNCTABLE_THREADS` at build time, else one per CPU.
+    fn default() -> Self {
+        match option_env!("FUNCTABLE_THREADS").and_then(|n| n.parse().ok()).and_then(NonZeroUsize::new) {
+            Some(n) => Self::from(n),
+            None => Self::from(std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)),
+        }
+    }
+}
+
+impl From<NonZeroUsize> for MultiThreadExecutor {
+    /// Starts `n - 1` pool threads, or as many as the system allows: with none, the caller runs
+    /// everything alone.
+    fn from(n: NonZeroUsize) -> Self {
+        let board = Arc::new(Board::new(n.get() - 1));
+        let pool = (0..n.get() - 1)
+            .map_while(|me| {
+                let board = Arc::clone(&board);
+                std::thread::Builder::new().stack_size(POOL_STACK).spawn(move || board.serve(me)).ok()
+            })
+            .collect();
+        Self { board, pool }
+    }
+}
+
+impl Executor for MultiThreadExecutor {
+    /// The pool and the calling thread.
     #[inline]
-    pub fn len(&self) -> usize {
-        self.tasks.len()
+    fn threads(&self) -> usize {
+        self.pool.len() + 1
     }
 
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.tasks.is_empty()
-    }
-}
-
-/// The arena's unit: closures aligned up to 16 bytes are stored in place.
-#[derive(Clone, Copy)]
-#[repr(C, align(16))]
-struct Block([MaybeUninit<u8>; 16]);
-
-const BLOCK: usize = size_of::<Block>();
-
-/// Bytes of closures a split keeps on the stack before it allocates.
-const INLINE: usize = 512;
-
-/// Runs the closure stored at `p` (moving it out), or only drops it.
-///
-/// # Safety
-/// `p` must hold an initialised `F`, not used again afterwards.
-unsafe fn call<F: FnOnce()>(p: *mut u8, run: bool) {
-    let p = p.cast::<F>();
-    if run {
-        // SAFETY: the caller hands over the `F` at `p`.
-        let f = unsafe { p.read() };
-        f();
-    } else {
-        // SAFETY: as above.
-        unsafe { p.drop_in_place() };
+    fn scope<'t, R>(&self, f: impl for<'s> FnOnce(&'s Scope<'s, 't>) -> R) -> R {
+        Scope::run(&self.board, f)
     }
 }
 
-/// One closure: where it is, and the function that runs or drops it. While tasks are pushed
-/// `at` is the offset into the arena (the buffer may still move); [`TaskArena::take`] turns it
-/// into the address.
-#[derive(Clone, Copy)]
-struct Raw {
-    at: *mut u8,
-    call: unsafe fn(*mut u8, bool),
-}
-
-/// Closures of any types, `FnOnce() + Send + 't`, stored back to back: the first [`INLINE`]
-/// bytes on the stack, the rest in one growable buffer (moved there whole once they do not fit:
-/// closures are plain bytes until run).
-///
-/// Its entries are the very `Vec` [`take`](Self::take) hands to the executor: no second
-/// allocation. Once taken, the arena must not move or grow; the closures belong to the
-/// [`TaskRef`]s.
-struct TaskArena<'t> {
-    inline: [Block; INLINE / BLOCK],
-    /// Empty while everything fits in `inline`.
-    heap: Vec<Block>,
-    used: usize,
-    entries: Vec<Raw>,
-    _tasks: PhantomData<dyn FnOnce() + Send + 't>,
-}
-
-impl<'t> TaskArena<'t> {
-    fn new() -> Self {
-        Self {
-            inline: [Block([MaybeUninit::uninit(); BLOCK]); INLINE / BLOCK],
-            heap: Vec::new(),
-            used: 0,
-            entries: Vec::new(),
-            _tasks: PhantomData,
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    fn base(&mut self) -> *mut u8 {
-        if self.heap.is_empty() { self.inline.as_mut_ptr().cast() } else { self.heap.as_mut_ptr().cast() }
-    }
-
-    #[inline]
-    fn push<F: FnOnce() + Send + 't>(&mut self, f: F) {
-        if align_of::<F>() <= BLOCK {
-            self.push_in_place(f);
-        } else {
-            // Over-aligned closures are rare: store a box of it instead.
-            let boxed = Box::new(f);
-            self.push_in_place(move || (*boxed)());
-        }
-    }
-
-    #[inline]
-    fn push_in_place<F: FnOnce() + Send + 't>(&mut self, f: F) {
-        const { assert!(align_of::<F>() <= BLOCK) };
-        let offset = self.used.next_multiple_of(align_of::<F>());
-        let end = offset + size_of::<F>();
-        let cap = if self.heap.is_empty() { INLINE } else { self.heap.len() * BLOCK };
-        if end > cap {
-            self.grow(end);
-        }
-        // SAFETY: `offset..end` is inside the storage and aligned for `F` (blocks are 16-aligned,
-        // `align_of::<F>()` divides 16); nothing else lives there.
-        unsafe { self.base().add(offset).cast::<F>().write(f) };
-        self.used = end;
-        if self.entries.capacity() == 0 {
-            // One allocation for a typical split, not 4 -> 8 -> 16.
-            self.entries.reserve_exact(16);
-        }
-        self.entries.push(Raw {
-            at: core::ptr::without_provenance_mut(offset),
-            call: call::<F>,
-        });
-    }
-
-    /// Room for `end` bytes, in the heap.
-    #[cold]
-    fn grow(&mut self, end: usize) {
-        let blocks = end.div_ceil(BLOCK).max(2 * (self.heap.len().max(INLINE / BLOCK)));
-        if self.heap.is_empty() {
-            self.heap.reserve_exact(blocks);
-            self.heap.extend_from_slice(&self.inline);
-        }
-        self.heap.resize(blocks, Block([MaybeUninit::uninit(); BLOCK]));
-    }
-
-    /// One [`TaskRef`] per closure, in push order; the closures now belong to them.
-    fn take(&mut self) -> Vec<TaskRef<'_>> {
-        let base = self.base();
-        let entries = core::mem::take(&mut self.entries);
-        let mut entries = core::mem::ManuallyDrop::new(entries);
-        let (ptr, len, cap) = (entries.as_mut_ptr(), entries.len(), entries.capacity());
-        for i in 0..len {
-            // SAFETY: `i < len`; the offset is inside the storage.
-            unsafe {
-                let e = &mut *ptr.add(i);
-                e.at = base.add(e.at.addr());
-            }
-        }
-        // SAFETY: `TaskRef` is a `repr(transparent)` `Raw`: same layout, same allocation.
-        unsafe { Vec::from_raw_parts(ptr.cast::<TaskRef<'_>>(), len, cap) }
-    }
-}
-
-impl Drop for TaskArena<'_> {
+impl Drop for MultiThreadExecutor {
     fn drop(&mut self) {
-        let base = self.base();
-        for e in &self.entries {
-            // SAFETY: never handed out (`take` empties `entries`), so every closure is still
-            // here, dropped once.
-            unsafe { (e.call)(base.add(e.at.addr()), false) };
+        self.board.quit();
+        for t in self.pool.drain(..) {
+            t.thread().unpark();
+            // A pool thread never panics: a task's panic is caught and resumed in its caller.
+            let _ = t.join();
         }
-    }
-}
-
-/// One closure in a [`TaskArena`]: running it moves the closure out. Dropped without running,
-/// the closure is leaked.
-#[repr(transparent)]
-struct TaskRef<'a> {
-    raw: Raw,
-    _borrow: PhantomData<&'a mut ()>,
-}
-
-// SAFETY: it owns a closure that is `Send` (required by `Split::spawn`).
-unsafe impl Send for TaskRef<'_> {}
-
-impl<'a> Execute<'a> for TaskRef<'a> {
-    type Output = ();
-
-    #[inline]
-    fn execute(self) {
-        // SAFETY: the closure at `at` was handed to this `TaskRef` alone, and runs once
-        // (`execute` consumes it).
-        unsafe { (self.raw.call)(self.raw.at, true) }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Executor, Split};
-    use crate::SingleThreadExecutor;
-    use alloc::rc::Rc;
-    use alloc::vec::Vec;
-    use core::cell::Cell;
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn execute_in_order() {
-        let base = 10;
-        let out = SingleThreadExecutor.execute((0..4).map(|i| move || base + i).collect());
-        assert_eq!(out, [10, 11, 12, 13]);
-        let mut seen = Vec::new();
-        SingleThreadExecutor.execute_ordered((0..3).map(|i| move || i * i).collect(), |x| seen.push(x));
-        assert_eq!(seen, [0, 1, 4]);
-    }
-
-    #[test]
-    fn split_runs_mixed_closures() {
-        #[repr(align(64))]
-        struct Wide(u64);
-
-        let hits = AtomicUsize::new(0);
-        let mut parts = [0u64; 3];
-        let wide = Wide(5);
-        SingleThreadExecutor.split(|s: &mut Split<'_>| {
-            let [a, b, c] = &mut parts;
-            s.spawn(|| *a = 1);
-            s.spawn(|| ()); // zero-sized
-            s.spawn(move || *b = wide.0); // over-aligned capture: boxed
-            let big = [7u64; 40]; // larger than a block
-            s.spawn(move || *c = big.iter().sum());
-            for _ in 0..100 {
-                s.spawn(|| {
-                    hits.fetch_add(1, Ordering::Relaxed);
-                });
-            }
-            assert_eq!(s.len(), 104);
-        });
-        assert_eq!(parts, [1, 5, 280]);
-        assert_eq!(hits.load(Ordering::Relaxed), 100);
-    }
-
-    /// Tasks never handed out (e.g. the split body panicked) are dropped with the arena.
-    #[test]
-    fn unrun_tasks_are_dropped() {
-        /// `Rc` is not `Send`; this test stays on one thread.
-        struct SendAnyway<T>(T);
-        // SAFETY: test only, single thread.
-        unsafe impl<T> Send for SendAnyway<T> {}
-
-        struct Counted(Rc<Cell<u32>>);
-        impl Drop for Counted {
-            fn drop(&mut self) {
-                self.0.set(self.0.get() + 1);
-            }
-        }
-
-        let drops = Rc::new(Cell::new(0));
-        {
-            let mut arena = super::TaskArena::new();
-            for _ in 0..3 {
-                let c = SendAnyway(Counted(drops.clone()));
-                arena.push(move || drop(c));
-            }
-        }
-        assert_eq!(drops.get(), 3);
     }
 }
