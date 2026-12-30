@@ -1,4 +1,4 @@
-//! Scheme 2 of `tests/dispatch.rs`: guaranteed tail calls. A separate file so stable
+//! Scheme 2 of `benches/dispatch.rs`: guaranteed tail calls. A separate file so stable
 //! toolchains never parse `become`.
 
 use super::{Halt, Insn, Isa, Vm};

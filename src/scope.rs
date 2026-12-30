@@ -449,20 +449,23 @@ impl Scope<'_, '_> {
     /// task, or it is seen here that it sleeps. For that, all these accesses are `SeqCst`.
     #[inline]
     fn offered(&self) {
-        if !self.board.wake() {
-            self.wake_caller();
+        if !self.board.wake() && !self.wake_caller() {
+            self.board.grow();
         }
     }
 
-    /// The caller is one more thread that may help, if no other can. Woken once each time it sleeps.
+    /// The caller is one more thread that may help, if no other can. Woken once each time it sleeps;
+    /// `false` if it does not.
     #[inline]
-    pub(crate) fn wake_caller(&self) {
-        if self.asleep.load(Ordering::SeqCst) && self.asleep.swap(false, Ordering::SeqCst) {
+    pub(crate) fn wake_caller(&self) -> bool {
+        let asleep = self.asleep.load(Ordering::SeqCst) && self.asleep.swap(false, Ordering::SeqCst);
+        if asleep {
             // SAFETY: written before `asleep` was first set, and never again.
             if let Some(caller) = unsafe { &*self.caller.get() } {
                 caller.unpark();
             }
         }
+        asleep
     }
 
     pub(crate) fn address(&self) -> *mut () {

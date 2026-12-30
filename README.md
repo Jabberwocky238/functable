@@ -18,9 +18,9 @@ functable = { version = "0.4", features = ["std"] }
 ### 1. Run different jobs, borrowing local variables
 
 ```rust
-use functable::{Executor, MultiThreadExecutor};
+use functable::{Executor, FixedThreadPoolExecutor};
 
-let exec = MultiThreadExecutor::default(); // one worker per CPU
+let exec = FixedThreadPoolExecutor::default(); // one worker per CPU
 let (mut evens, mut total) = (Vec::<i32>::new(), 0);
 let data = [1, 2, 3, 4];
 
@@ -38,13 +38,30 @@ Any closure without arguments is a task; the second argument says what it waits 
 same methods and runs everything on the calling thread. For a single task there is
 `exec.execute(task)`.
 
+If the load varies, let the pool grow and shrink:
+
+```rust
+use functable::{Executor, FlexibleThreadPoolExecutor};
+
+// 2 workers at first, 16 at most; one more whenever over 8 tasks wait and no worker is free
+let exec = FlexibleThreadPoolExecutor::new(2..=16, 8);
+exec.scope(|e| {
+    for _ in 0..100 {
+        e.execute(|| { /* ... */ }, None);
+    }
+});
+assert!((2..=16).contains(&exec.current_threads()));
+```
+
+Both limits count the calling thread. Threads above the lower one end after a second without work.
+
 ### 2. Collect results
 
 ```rust
-use functable::{Executor, MultiThreadExecutor};
+use functable::{Executor, FixedThreadPoolExecutor};
 
 let mut squares = [0; 4];
-MultiThreadExecutor::default().scope(|e| {
+FixedThreadPoolExecutor::default().scope(|e| {
     for (i, out) in squares.iter_mut().enumerate() {
         e.execute(move || *out = i * i, None); // each writes its own place
     }
@@ -57,9 +74,9 @@ Tasks return nothing: they write to what they borrow.
 ### 3. Split work from inside a task
 
 ```rust
-use functable::{Executor, MultiThreadExecutor};
+use functable::{Executor, FixedThreadPoolExecutor};
 
-fn sort(exec: &MultiThreadExecutor, xs: &mut [u32]) {
+fn sort(exec: &FixedThreadPoolExecutor, xs: &mut [u32]) {
     if xs.len() <= 1000 {
         return xs.sort_unstable(); // small enough: no point in splitting
     }
@@ -73,7 +90,7 @@ fn sort(exec: &MultiThreadExecutor, xs: &mut [u32]) {
 }
 
 let mut xs: Vec<u32> = (0..10_000).rev().collect();
-sort(&MultiThreadExecutor::default(), &mut xs);
+sort(&FixedThreadPoolExecutor::default(), &mut xs);
 assert!(xs.is_sorted());
 ```
 
@@ -84,7 +101,7 @@ Stop splitting in time: a task should take at least a few microseconds.
 
 ```rust
 use std::sync::atomic::{AtomicU64, Ordering};
-use functable::{Executor, MultiThreadExecutor, Scope};
+use functable::{Executor, FixedThreadPoolExecutor, Scope};
 
 struct Tree { children: Vec<Vec<usize>>, seen: AtomicU64 }
 
@@ -96,7 +113,7 @@ fn visit<'s>(e: &'s Scope<'s, '_>, tree: &'s Tree, node: usize) {
 }
 
 let tree = Tree { children: vec![vec![1, 2], vec![3], vec![], vec![4], vec![]], seen: AtomicU64::new(0) };
-MultiThreadExecutor::default().scope(|e| visit(e, &tree, 0)); // returns once nothing is left
+FixedThreadPoolExecutor::default().scope(|e| visit(e, &tree, 0)); // returns once nothing is left
 assert_eq!(tree.seen.into_inner(), 0b11111);
 ```
 
@@ -107,11 +124,11 @@ Prefer this to example 3 when the results need not come back to the task that sp
 
 ```rust
 use std::sync::atomic::{AtomicU64, Ordering};
-use functable::{Executor, MultiThreadExecutor};
+use functable::{Executor, FixedThreadPoolExecutor};
 
 let (rate, sum) = (AtomicU64::new(0), AtomicU64::new(0));
 
-MultiThreadExecutor::default().scope(|e| {
+FixedThreadPoolExecutor::default().scope(|e| {
     let load = e.execute(|| rate.store(7, Ordering::Relaxed), None);
     let prices: Vec<u32> = [10, 20, 30]
         .map(|n| {
@@ -131,12 +148,12 @@ exist only for tasks already added, so tasks cannot wait in a circle.
 
 ```rust
 use std::sync::atomic::{AtomicU64, Ordering};
-use functable::{Executor, ExecBatch, MultiThreadExecutor};
+use functable::{Executor, ExecBatch, FixedThreadPoolExecutor};
 
 let n = AtomicU64::new(0);
 let add = |by| { let n = &n; move || { n.fetch_add(by, Ordering::Relaxed); } };
 
-MultiThreadExecutor::default().scope(|e| {
+FixedThreadPoolExecutor::default().scope(|e| {
     let first = e.execute(add(1), None);
 
     let mut batch = ExecBatch::new();
@@ -156,11 +173,11 @@ one by one, as nothing runs before all are there.
 
 ```rust
 use std::sync::atomic::{AtomicU64, Ordering};
-use functable::{Executor, MultiThreadExecutor};
+use functable::{Executor, FixedThreadPoolExecutor};
 
 let balance = AtomicU64::new(0);
 
-MultiThreadExecutor::default().scope(|e| {
+FixedThreadPoolExecutor::default().scope(|e| {
     let mut last: Option<u32> = None;
     for n in [1, 20, 300] {
         let balance = &balance;
@@ -218,7 +235,7 @@ The same `total` serves both. With `&[&dyn Shape]` the second call would lose th
 ### 10. Many objects of a few types, in parallel
 
 ```rust
-use functable::{vtable, Buckets, Executor, MultiThreadExecutor};
+use functable::{vtable, Buckets, Executor, FixedThreadPoolExecutor};
 
 #[vtable]
 trait Body: Send + Sync {
@@ -234,7 +251,7 @@ let mut world: Buckets<BodyVtable> = Buckets::new();
 world.extend((0..5000).map(|_| Ball { y: 100.0, v: 0.0 }));
 world.extend((0..5000).map(|_| Cloud { x: 0.0 }));
 
-MultiThreadExecutor::default().scope(|e| {
+FixedThreadPoolExecutor::default().scope(|e| {
     for group in world.groups_mut() {           // objects are stored by type
         for mut chunk in group.chunks_mut(1024) {
             e.execute(move || {

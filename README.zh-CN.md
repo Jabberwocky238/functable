@@ -17,9 +17,9 @@ functable = { version = "0.4", features = ["std"] }
 ### 1. 并行跑几件不同的事，可以借用局部变量
 
 ```rust
-use functable::{Executor, MultiThreadExecutor};
+use functable::{Executor, FixedThreadPoolExecutor};
 
-let exec = MultiThreadExecutor::default(); // 每个 CPU 一个工作线程
+let exec = FixedThreadPoolExecutor::default(); // 每个 CPU 一个工作线程
 let (mut evens, mut total) = (Vec::<i32>::new(), 0);
 let data = [1, 2, 3, 4];
 
@@ -35,13 +35,30 @@ assert_eq!(total, 10);
 任何不带参数的闭包都是任务；第二个参数写它要等谁（见例 5 到 7）。任务加进去就可能开始跑。执行器建一个，到处传着用；
 `SingleThreadExecutor` 的方法相同，全部在当前线程上跑。只有一个任务时可以直接 `exec.execute(task)`。
 
+负载忽高忽低时，用能伸缩的线程池：
+
+```rust
+use functable::{Executor, FlexibleThreadPoolExecutor};
+
+// 开始 2 个工作线程，最多 16 个；没有空闲线程、且等着跑的任务超过 8 个时，加一个
+let exec = FlexibleThreadPoolExecutor::new(2..=16, 8);
+exec.scope(|e| {
+    for _ in 0..100 {
+        e.execute(|| { /* ... */ }, None);
+    }
+});
+assert!((2..=16).contains(&exec.current_threads()));
+```
+
+上限和下限都把调用线程算在内。超出下限的线程，闲满一秒就退出。
+
 ### 2. 收集结果
 
 ```rust
-use functable::{Executor, MultiThreadExecutor};
+use functable::{Executor, FixedThreadPoolExecutor};
 
 let mut squares = [0; 4];
-MultiThreadExecutor::default().scope(|e| {
+FixedThreadPoolExecutor::default().scope(|e| {
     for (i, out) in squares.iter_mut().enumerate() {
         e.execute(move || *out = i * i, None); // 各写各的位置
     }
@@ -54,9 +71,9 @@ assert_eq!(squares, [0, 1, 4, 9]);
 ### 3. 在任务里再拆任务
 
 ```rust
-use functable::{Executor, MultiThreadExecutor};
+use functable::{Executor, FixedThreadPoolExecutor};
 
-fn sort(exec: &MultiThreadExecutor, xs: &mut [u32]) {
+fn sort(exec: &FixedThreadPoolExecutor, xs: &mut [u32]) {
     if xs.len() <= 1000 {
         return xs.sort_unstable(); // 够小了，再拆不划算
     }
@@ -70,7 +87,7 @@ fn sort(exec: &MultiThreadExecutor, xs: &mut [u32]) {
 }
 
 let mut xs: Vec<u32> = (0..10_000).rev().collect();
-sort(&MultiThreadExecutor::default(), &mut xs);
+sort(&FixedThreadPoolExecutor::default(), &mut xs);
 assert!(xs.is_sorted());
 ```
 
@@ -81,7 +98,7 @@ assert!(xs.is_sorted());
 
 ```rust
 use std::sync::atomic::{AtomicU64, Ordering};
-use functable::{Executor, MultiThreadExecutor, Scope};
+use functable::{Executor, FixedThreadPoolExecutor, Scope};
 
 struct Tree { children: Vec<Vec<usize>>, seen: AtomicU64 }
 
@@ -93,7 +110,7 @@ fn visit<'s>(e: &'s Scope<'s, '_>, tree: &'s Tree, node: usize) {
 }
 
 let tree = Tree { children: vec![vec![1, 2], vec![3], vec![], vec![4], vec![]], seen: AtomicU64::new(0) };
-MultiThreadExecutor::default().scope(|e| visit(e, &tree, 0)); // 全部跑完才返回
+FixedThreadPoolExecutor::default().scope(|e| visit(e, &tree, 0)); // 全部跑完才返回
 assert_eq!(tree.seen.into_inner(), 0b11111);
 ```
 
@@ -103,11 +120,11 @@ assert_eq!(tree.seen.into_inner(), 0b11111);
 
 ```rust
 use std::sync::atomic::{AtomicU64, Ordering};
-use functable::{Executor, MultiThreadExecutor};
+use functable::{Executor, FixedThreadPoolExecutor};
 
 let (rate, sum) = (AtomicU64::new(0), AtomicU64::new(0));
 
-MultiThreadExecutor::default().scope(|e| {
+FixedThreadPoolExecutor::default().scope(|e| {
     let load = e.execute(|| rate.store(7, Ordering::Relaxed), None);
     let prices: Vec<u32> = [10, 20, 30]
         .map(|n| {
@@ -126,12 +143,12 @@ MultiThreadExecutor::default().scope(|e| {
 
 ```rust
 use std::sync::atomic::{AtomicU64, Ordering};
-use functable::{Executor, ExecBatch, MultiThreadExecutor};
+use functable::{Executor, ExecBatch, FixedThreadPoolExecutor};
 
 let n = AtomicU64::new(0);
 let add = |by| { let n = &n; move || { n.fetch_add(by, Ordering::Relaxed); } };
 
-MultiThreadExecutor::default().scope(|e| {
+FixedThreadPoolExecutor::default().scope(|e| {
     let first = e.execute(add(1), None);
 
     let mut batch = ExecBatch::new();
@@ -150,11 +167,11 @@ MultiThreadExecutor::default().scope(|e| {
 
 ```rust
 use std::sync::atomic::{AtomicU64, Ordering};
-use functable::{Executor, MultiThreadExecutor};
+use functable::{Executor, FixedThreadPoolExecutor};
 
 let balance = AtomicU64::new(0);
 
-MultiThreadExecutor::default().scope(|e| {
+FixedThreadPoolExecutor::default().scope(|e| {
     let mut last: Option<u32> = None;
     for n in [1, 20, 300] {
         let balance = &balance;
@@ -212,7 +229,7 @@ assert_eq!(total(&[Square(1.0), Square(2.0)]), 5.0);  // 只有一种类型：�
 ### 10. 几种类型的大量对象，并行处理
 
 ```rust
-use functable::{vtable, Buckets, Executor, MultiThreadExecutor};
+use functable::{vtable, Buckets, Executor, FixedThreadPoolExecutor};
 
 #[vtable]
 trait Body: Send + Sync {
@@ -228,7 +245,7 @@ let mut world: Buckets<BodyVtable> = Buckets::new();
 world.extend((0..5000).map(|_| Ball { y: 100.0, v: 0.0 }));
 world.extend((0..5000).map(|_| Cloud { x: 0.0 }));
 
-MultiThreadExecutor::default().scope(|e| {
+FixedThreadPoolExecutor::default().scope(|e| {
     for group in world.groups_mut() {           // 对象按类型分开存放
         for mut chunk in group.chunks_mut(1024) {
             e.execute(move || {

@@ -21,7 +21,7 @@
 //! | [`Threads`] | which types a set admits, hence which handles cross threads |
 //! | [`Executable`] | a task: any closure |
 //! | `Executor` / `Scope` / `ExecBatch` (`std`) | runs tasks: one, as many as a closure and the tasks themselves add, or many that enter at once |
-//! | `SingleThreadExecutor`, `MultiThreadExecutor` (`std`) | the executors: the calling thread, a lock-free thread pool |
+//! | `SingleThreadExecutor`, `FixedThreadPoolExecutor`, `FlexibleThreadPoolExecutor` (`std`) | the executors: the calling thread, a lock-free thread pool, one that grows while busy |
 //! | [`FnTable`] / [`Slot`] (`alloc`) | registry keyed by `K`, with stable slots for hot paths |
 //!
 //! ```
@@ -183,7 +183,7 @@ pub use batch::ExecBatch;
 #[cfg(feature = "alloc")]
 pub use buckets::{Bucket, BucketMut, Buckets};
 #[cfg(feature = "std")]
-pub use exec::{Executor, MultiThreadExecutor, SingleThreadExecutor};
+pub use exec::{Executor, FixedThreadPoolExecutor, FlexibleThreadPoolExecutor, MultiThreadExecutor, SingleThreadExecutor};
 #[cfg(feature = "std")]
 pub use scope::Scope;
 pub use jump::JumpTable;

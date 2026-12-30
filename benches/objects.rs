@@ -7,7 +7,7 @@
 //! | `Buckets batch` | [`Buckets`] + generated `ShapeBatch::area`: one indirect call per type, results a chunk at a time |
 //! | `Buckets slices` | [`Buckets::slice`] per type into generic code: monomorphic, inlined |
 //!
-//! `cargo test --release --test objects -- --ignored --nocapture`.
+//! `cargo bench --bench objects`.
 
 // Timing inputs only: f64 precision is plenty.
 #![allow(clippy::cast_precision_loss)]
@@ -164,22 +164,17 @@ fn agree(r: &[f64]) -> bool {
     r.iter().all(|x| (x - r[0]).abs() <= 1e-9 * r[0].abs())
 }
 
-#[test]
 fn object_ways_agree() {
     let r = all_ways(1_000, &|_, run| run());
     assert!(agree(&r), "{r:?}");
 }
 
-#[test]
-#[ignore = "timing; run with --release -- --ignored --nocapture"]
 fn object_timing() {
     let r = all_ways(1_000_000, &time);
     assert!(agree(&r), "{r:?}");
 }
 
 /// Filling: `Buckets::extend` per type against pushing into one `Vec` per type by hand.
-#[test]
-#[ignore = "timing; run with --release -- --ignored --nocapture"]
 fn push_timing() {
     const N: usize = 1_000_000;
     let time = |name: &str, run: &dyn Fn() -> usize| {
@@ -214,3 +209,12 @@ fn push_timing() {
     });
 }
 
+/// `cargo bench` times; `cargo test` only checks.
+fn main() {
+    if std::env::args().any(|a| a == "--bench") {
+        object_timing();
+        push_timing();
+    } else {
+        object_ways_agree();
+    }
+}

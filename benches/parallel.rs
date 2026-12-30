@@ -1,17 +1,16 @@
 //! What tasks cost on the pool, by the number of threads.
-//! `cargo test --release --features std --test parallel -- --ignored --nocapture --test-threads=1`
-#![cfg(feature = "std")]
+//! `cargo bench --features std --bench parallel`
 // Ratios only; numbers nobody needs.
 #![allow(clippy::cast_precision_loss, dropping_copy_types)]
 
 use core::num::NonZeroUsize;
-use functable::{ExecBatch, Executor, MultiThreadExecutor, Scope};
+use functable::{ExecBatch, Executor, FixedThreadPoolExecutor, FlexibleThreadPoolExecutor, Scope};
 use std::hint::black_box;
 use std::time::Instant;
 
-fn pools() -> impl Iterator<Item = MultiThreadExecutor> {
+fn pools() -> impl Iterator<Item = FixedThreadPoolExecutor> {
     let cpus = std::thread::available_parallelism().unwrap().get();
-    [1, 2, 4, 8, 16, 32, 64].into_iter().filter(move |&n| n <= cpus).map(|n| MultiThreadExecutor::from(NonZeroUsize::new(n).unwrap()))
+    [1, 2, 4, 8, 16, 32, 64].into_iter().filter(move |&n| n <= cpus).map(|n| FixedThreadPoolExecutor::from(NonZeroUsize::new(n).unwrap()))
 }
 
 /// The best of 5, per task, with so many callers at once.
@@ -32,8 +31,6 @@ fn work(n: u32) {
 }
 
 /// 30 000 tasks, empty or of about 0.5 µs.
-#[test]
-#[ignore = "timing; run with --release -- --ignored --nocapture"]
 fn pool_timing() {
     const N: u32 = 30_000;
     let pools: Vec<_> = pools().collect();
@@ -72,11 +69,9 @@ fn pool_timing() {
 
 /// A binary tree of 2^13 leaves of about 0.5 µs, per leaf: a scope at each level, by one caller and
 /// by 8 at once; and the same tree in one scope, with tasks that add tasks.
-#[test]
-#[ignore = "timing; run with --release -- --ignored --nocapture"]
 fn nested_timing() {
     const DEPTH: u32 = 13;
-    fn split(x: &MultiThreadExecutor, depth: u32) {
+    fn split(x: &FixedThreadPoolExecutor, depth: u32) {
         if depth == 0 {
             return work(2_000);
         }
@@ -98,8 +93,6 @@ fn nested_timing() {
 }
 
 /// Scopes of a few empty tasks.
-#[test]
-#[ignore = "timing; run with --release -- --ignored --nocapture"]
 fn small_timing() {
     println!("ns / task, tasks per scope: 1      8     64    1000");
     for x in pools() {
@@ -113,10 +106,8 @@ fn small_timing() {
 }
 
 /// 30 000 empty tasks that own so many words.
-#[test]
-#[ignore = "timing; run with --release -- --ignored --nocapture"]
 fn closure_timing() {
-    fn of<const WORDS: usize>(x: &MultiThreadExecutor) -> f64 {
+    fn of<const WORDS: usize>(x: &FixedThreadPoolExecutor) -> f64 {
         const N: usize = 30_000;
         time(1, N, || {
             x.scope(|e| {
@@ -130,5 +121,41 @@ fn closure_timing() {
     println!("ns / task, bytes per closure: 8     24     48     64    256");
     for x in pools() {
         println!("threads {:>3}               {:>7.1}{:>7.1}{:>7.1}{:>7.1}{:>7.1}", x.threads(), of::<1>(&x), of::<3>(&x), of::<6>(&x), of::<8>(&x), of::<32>(&x));
+    }
+}
+
+/// The fixed pool against the flexible one, both with one worker per CPU at most: all there from the
+/// start, and grown from 1; tasks empty and of about 0.5 µs. Then what it takes to grow: a new pool
+/// each time, 1000 tasks of about 20 µs.
+fn flexible_timing() {
+    fn free(x: &(impl Executor + Sync), size: u32) -> f64 {
+        const N: usize = 30_000;
+        time(1, N, || x.scope(|e| (0..N).for_each(|_| drop(e.execute(move || work(size), None)))))
+    }
+    fn new<X: Executor>(pool: impl Fn() -> X + Sync) -> f64 {
+        const N: usize = 1000;
+        time(1, N, || pool().scope(|e| (0..N).for_each(|_| drop(e.execute(|| work(80_000), None)))))
+    }
+    let cpus = std::thread::available_parallelism().unwrap();
+    let n = cpus.get();
+    println!("ns / task               empty  0.5 µs  new pool, 20 µs");
+    let x = FixedThreadPoolExecutor::from(cpus);
+    println!("fixed               {:>9.1}{:>8.1}{:>17.1}", free(&x, 0), free(&x, 2_000), new(|| FixedThreadPoolExecutor::from(cpus)));
+    drop(x);
+    for (low, busy) in [(n, 0), (1, 0), (1, 8), (1, 64)] {
+        let pool = || FlexibleThreadPoolExecutor::new(low..=n, busy);
+        let x = pool();
+        println!("{:<20}{:>9.1}{:>8.1}{:>17.1}", format!("{low}..={n}, busy {busy}"), free(&x, 0), free(&x, 2_000), new(pool));
+    }
+}
+
+/// Only `cargo bench` times. `cargo test` has nothing to do here: `tests/` checks the executors.
+fn main() {
+    if std::env::args().any(|a| a == "--bench") {
+        pool_timing();
+        nested_timing();
+        small_timing();
+        closure_timing();
+        flexible_timing();
     }
 }

@@ -11,14 +11,22 @@
 //! Nobody spins. A thread without work says so in a bitmap, looks once more, and parks. There is
 //! one signal, [`Board::wake`], and one of it at a time: whoever offers a task wakes a thread
 //! unless one is on its way already, and whoever takes a task while there are more wakes the next.
+//!
+//! A board made with a `busy` limit has more seats than threads at first. Whoever offers or takes a
+//! task when nobody is left to wake, and more tasks than that wait, starts one more thread, one at a
+//! time ([`Board::grow`]). A thread too many leaves after [`KEEP`] without work. Nothing relies on
+//! either: the caller of a scope can always run its tasks alone.
 
 extern crate std;
 
 use alloc::boxed::Box;
+use alloc::sync::{Arc, Weak};
 use core::array;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
-use std::thread::Thread;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::time::Duration;
+use std::thread::{JoinHandle, Thread};
+use std::time::Instant;
 
 use crate::Scope;
 use crate::scope::Task;
@@ -209,33 +217,177 @@ fn bits(word: u64) -> impl Iterator<Item = usize> {
     core::iter::successors(Some(word).filter(|&w| w != 0), rest).map(|w| w.trailing_zeros() as usize)
 }
 
+/// Stack of a pool thread: 4 MiB, and no more. A task that recurses deeply keeps its own work
+/// stack on the heap, or adds tasks instead.
+const POOL_STACK: usize = 4 << 20;
+
+/// How long a thread above the lower limit stays without work.
+const KEEP: Duration = Duration::from_secs(1);
+
+/// A place for a pool thread. Threads may come and go; the seat stays.
+#[derive(Default)]
+struct Seat {
+    taken: AtomicBool,
+    /// Its handle, to wake it. Set by the thread itself before it is ever idle.
+    thread: AtomicPtr<Thread>,
+    /// To join it. Set by who started it; whoever swaps it out has it.
+    join: AtomicPtr<JoinHandle<()>>,
+    /// How many calls of [`Board::wake`] are through with `thread`.
+    woken: AtomicUsize,
+}
+
+impl Seat {
+    /// Takes the handle to join the thread with, if it is there.
+    fn take_join(&self) -> Option<Box<JoinHandle<()>>> {
+        let join = self.join.swap(ptr::null_mut(), Ordering::AcqRel);
+        // SAFETY: from `Box::into_raw` in `start`; the swap took it.
+        (!join.is_null()).then(|| unsafe { Box::from_raw(join) })
+    }
+
+    /// Frees the handle of a thread that nobody wakes any more.
+    fn clear(&self) {
+        let thread = self.thread.swap(ptr::null_mut(), Ordering::AcqRel);
+        if !thread.is_null() {
+            // SAFETY: from `Box::into_raw` in `serve`; the swap took it.
+            drop(unsafe { Box::from_raw(thread) });
+        }
+    }
+}
+
 pub(crate) struct Board {
     first: Page,
     /// The pool threads that found nothing to do, each a bit.
     idle: Box<[AtomicU64]>,
     /// A thread was woken and has not looked for work yet.
     waking: AtomicBool,
-    /// Handles of the pool threads, to wake them. Each is set by the thread itself before it is
-    /// ever idle.
-    threads: Box<[AtomicPtr<Thread>]>,
+    /// One for each pool thread there may be.
+    seats: Box<[Seat]>,
+    /// How many are taken.
+    alive: AtomicUsize,
+    /// How many threads stay, work or not.
+    low: usize,
+    /// With more tasks than this waiting, another thread is started. `None`: never.
+    busy: Option<usize>,
+    /// A thread was started by [`grow`](Self::grow) and does not run yet.
+    starting: AtomicBool,
+    /// The system gave no thread when last asked, and none has left since.
+    refused: AtomicBool,
+    /// Itself, for the threads it starts.
+    this: Weak<Self>,
     quit: AtomicBool,
 }
 
 impl Board {
-    /// For at most `threads` pool threads.
-    pub(crate) fn new(threads: usize) -> Self {
+    /// Without pool threads.
+    pub(crate) fn alone() -> Self {
+        Self::new(0, 0, None, Weak::new())
+    }
+
+    /// Starts `low` pool threads, or as many as the system allows. See [`Board`] for the others.
+    pub(crate) fn start_pool(low: usize, high: usize, busy: Option<usize>) -> Arc<Self> {
+        let board = Arc::new_cyclic(|this| Self::new(low, high, busy, Weak::clone(this)));
+        let _ = (0..low).all(|_| board.start());
+        board
+    }
+
+    fn new(low: usize, high: usize, busy: Option<usize>, this: Weak<Self>) -> Self {
         Self {
             first: Page::default(),
-            idle: (0..threads.div_ceil(BITS)).map(|_| AtomicU64::new(0)).collect(),
+            idle: (0..high.div_ceil(BITS)).map(|_| AtomicU64::new(0)).collect(),
             waking: AtomicBool::new(false),
-            threads: (0..threads).map(|_| AtomicPtr::new(ptr::null_mut())).collect(),
+            seats: (0..high).map(|_| Seat::default()).collect(),
+            alive: AtomicUsize::new(0),
+            low,
+            busy,
+            starting: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
+            this,
             quit: AtomicBool::new(false),
         }
     }
 
-    /// Pool thread `me`: runs tasks of any scope, parks when there are none, until told to quit.
-    pub(crate) fn serve(&self, me: usize) {
-        self.threads[me].store(Box::into_raw(Box::new(std::thread::current())), Ordering::Release);
+    /// How many pool threads there are now.
+    pub(crate) fn alive(&self) -> usize {
+        self.alive.load(Ordering::Relaxed)
+    }
+
+    /// How many pool threads there may be.
+    pub(crate) fn seats(&self) -> usize {
+        self.seats.len()
+    }
+
+    /// Starts a pool thread; `false` if there is no seat, or the system gives none.
+    fn start(&self) -> bool {
+        let free = |s: &Seat| !s.taken.load(Ordering::Relaxed) && !s.taken.swap(true, Ordering::Acquire);
+        let Some(board) = self.this.upgrade() else { return false };
+        let Some(me) = self.seats.iter().position(free) else { return false };
+        self.alive.fetch_add(1, Ordering::Relaxed);
+        let started = std::thread::Builder::new().stack_size(POOL_STACK).spawn(move || board.serve(me));
+        if let Ok(join) = started {
+            self.seats[me].join.store(Box::into_raw(Box::new(join)), Ordering::Release);
+            return true;
+        }
+        self.refused.store(true, Ordering::Relaxed);
+        self.alive.fetch_sub(1, Ordering::Relaxed);
+        self.seats[me].taken.store(false, Ordering::Release);
+        false
+    }
+
+    /// Starts one more thread if too many tasks wait, unless one is starting already: that one calls
+    /// this again when it takes its first task.
+    #[inline]
+    pub(crate) fn grow(&self) {
+        if let Some(busy) = self.busy
+            && self.alive() < self.seats.len()
+            && !self.starting.load(Ordering::Relaxed)
+            && !self.refused.load(Ordering::Relaxed)
+            && self.more_wait_than(busy)
+            && !self.starting.swap(true, Ordering::Relaxed)
+            && !self.start()
+        {
+            self.starting.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn more_wait_than(&self, limit: usize) -> bool {
+        let mut waiting = 0;
+        self.pages().flat_map(Page::hot).any(|b| {
+            waiting += b.ready.load(Ordering::Relaxed).count_ones() as usize;
+            waiting > limit
+        })
+    }
+
+    /// Pool thread `me`, not marked idle, leaves if there are more than `low`. `called`: how often
+    /// its idle bit was cleared for it. `false` if it is to stay.
+    fn leave(&self, me: usize, called: usize) -> bool {
+        let seat = &self.seats[me];
+        // Whoever cleared the bit may still be about to use the handle, which is freed here.
+        if seat.woken.load(Ordering::Acquire) != called {
+            return false;
+        }
+        let fewer = |n: usize| (n > self.low).then(|| n - 1);
+        if self.alive.try_update(Ordering::Relaxed, Ordering::Relaxed, fewer).is_err() {
+            return false;
+        }
+        // Not there: whoever started this thread is about to set it, or the pool is being dropped.
+        if seat.take_join().is_none() {
+            self.alive.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        seat.clear();
+        self.refused.store(false, Ordering::Relaxed);
+        seat.taken.store(false, Ordering::Release);
+        true
+    }
+
+    /// Pool thread `me`: runs tasks of any scope, parks when there are none, until told to quit or
+    /// not needed any more.
+    fn serve(&self, me: usize) {
+        let seat = &self.seats[me];
+        seat.thread.store(Box::into_raw(Box::new(std::thread::current())), Ordering::Release);
+        // Whoever sat here before left only once this was up to date.
+        let mut called = seat.woken.load(Ordering::Acquire);
+        self.starting.store(false, Ordering::Relaxed);
         let (idle, bit) = (&self.idle[me / BITS], 1 << (me % BITS));
         let mut page = &self.first;
         while !self.quit.load(Ordering::Acquire) {
@@ -244,20 +396,36 @@ impl Board {
             }
             // Either whoever offers a task sees the bit, or the task is seen here.
             idle.fetch_or(bit, Ordering::SeqCst);
+            let mut unused = false;
             if !self.any_ready(|_| true) && !self.quit.load(Ordering::Acquire) {
-                std::thread::park();
+                if self.alive() > self.low {
+                    let since = Instant::now();
+                    std::thread::park_timeout(KEEP);
+                    unused = since.elapsed() >= KEEP;
+                } else {
+                    std::thread::park();
+                }
             }
-            if idle.fetch_and(!bit, Ordering::AcqRel) & bit == 0 {
+            // `SeqCst`: whoever saw the bit offered its task before, so it is seen before leaving.
+            if idle.fetch_and(!bit, Ordering::SeqCst) & bit == 0 {
+                called = called.wrapping_add(1);
                 // Woken by `wake`: whoever offers a task from here on wakes another. A task offered
                 // before is seen when looking for work.
                 self.waking.store(false, Ordering::SeqCst);
+            } else if unused && !self.any_ready(|_| true) && self.leave(me, called) {
+                return;
             }
         }
     }
 
-    /// Tells the pool threads to quit. They are still to be unparked.
+    /// Ends the pool threads. No scope is left, so none is started any more.
     pub(crate) fn quit(&self) {
         self.quit.store(true, Ordering::Release);
+        for join in self.seats.iter().filter_map(Seat::take_join) {
+            join.thread().unpark();
+            // A pool thread never panics: a task's panic is caught and resumed in its caller.
+            let _ = join.join();
+        }
     }
 
     fn pages(&self) -> impl Iterator<Item = &Page> {
@@ -308,7 +476,7 @@ impl Board {
         let mut ran = 0;
         loop {
             // Without pool threads nobody else could run them meanwhile.
-            let Some((tasks, more)) = block.take(self.threads.is_empty()) else {
+            let Some((tasks, more)) = block.take(self.seats.is_empty()) else {
                 if block.cool() {
                     continue;
                 }
@@ -332,15 +500,16 @@ impl Board {
     }
 
     /// After taking a task of `scope`: wakes a thread if one is idle and there are more tasks
-    /// (`more`: in the same block). If only the caller of the scope is, it wakes for its own.
+    /// (`more`: in the same block). If only the caller of the scope is, it wakes for its own. If
+    /// nobody is, there may be too few threads.
     #[inline]
     fn share(&self, more: bool, scope: &Scope<'_, '_>) {
         if self.any_idle() {
             if more || self.any_ready(|_| true) {
                 self.wake();
             }
-        } else if more {
-            scope.wake_caller();
+        } else if !(more && scope.wake_caller()) {
+            self.grow();
         }
     }
 
@@ -360,9 +529,11 @@ impl Board {
                     let bit = idle.isolate_lowest_one();
                     idle = word.fetch_and(!bit, Ordering::AcqRel);
                     if idle & bit != 0 {
-                        let thread = self.threads[w * BITS + bit.trailing_zeros() as usize].load(Ordering::Acquire);
-                        // SAFETY: set before the bit ever was; freed only when the board is dropped.
-                        unsafe { &*thread }.unpark();
+                        let seat = &self.seats[w * BITS + bit.trailing_zeros() as usize];
+                        // SAFETY: set before the bit ever was; the thread does not leave, which frees
+                        // it, before this is counted in `woken`.
+                        unsafe { &*seat.thread.load(Ordering::Acquire) }.unpark();
+                        seat.woken.fetch_add(1, Ordering::Release);
                         return true;
                     }
                 }
@@ -393,12 +564,6 @@ impl Drop for Board {
             // SAFETY: from `Box::into_raw` in `next_or_new`; nobody else has the board any more.
             next = *unsafe { Box::from_raw(next) }.next.get_mut();
         }
-        for thread in &mut self.threads {
-            let thread = *thread.get_mut();
-            if !thread.is_null() {
-                // SAFETY: from `Box::into_raw` in `serve`, whose thread has ended.
-                drop(unsafe { Box::from_raw(thread) });
-            }
-        }
+        self.seats.iter().for_each(Seat::clear);
     }
 }

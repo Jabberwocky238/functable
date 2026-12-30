@@ -11,7 +11,7 @@
 //! read from memory, as in an interpreter. The arms are written out below on
 //! purpose, as a user would write them.
 //!
-//! `cargo test --release --test big -- --ignored --nocapture`
+//! `cargo bench --bench big`
 
 // The arms are written out (too_many_lines); arm 0 and `_` run the same handler on purpose.
 #![allow(clippy::too_many_lines, clippy::match_same_arms)]
@@ -203,7 +203,6 @@ fn all_ways(code: &[(u8, u64)], each: &dyn Fn(&str, &dyn Fn() -> u64) -> u64) ->
     ]
 }
 
-#[test]
 fn big_ways_agree() {
     for code in [random(10_000), cyclic(10_000)] {
         let r = all_ways(&code, &|_, run| run());
@@ -211,8 +210,6 @@ fn big_ways_agree() {
     }
 }
 
-#[test]
-#[ignore = "timing; run with --release -- --ignored --nocapture"]
 fn big_timing() {
     let time = |name: &str, run: &dyn Fn() -> u64| {
         let mut best = u128::MAX;
@@ -228,5 +225,14 @@ fn big_timing() {
     for (name, code) in [("random", random(10_000_000)), ("cyclic", cyclic(10_000_000))] {
         println!("-- {name}");
         all_ways(&code, &time);
+    }
+}
+
+/// `cargo bench` times; `cargo test` only checks.
+fn main() {
+    if std::env::args().any(|a| a == "--bench") {
+        big_timing();
+    } else {
+        big_ways_agree();
     }
 }

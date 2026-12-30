@@ -5,7 +5,7 @@
 
 use core::num::NonZeroUsize;
 use core::sync::atomic::{AtomicU64, Ordering};
-use functable::{Executor, MultiThreadExecutor};
+use functable::{Executor, FixedThreadPoolExecutor};
 use std::process::Command;
 
 const ASKED: usize = 1000;
@@ -31,7 +31,7 @@ fn limited(name: &str, kib: usize) -> bool {
 }
 
 /// Flat and nested: every task is done, whoever does it.
-fn works(x: &MultiThreadExecutor) {
+fn works(x: &FixedThreadPoolExecutor) {
     let sum = AtomicU64::new(0);
     let add = |n| {
         x.scope(|e| {
@@ -49,7 +49,7 @@ fn works(x: &MultiThreadExecutor) {
 #[test]
 fn a_pool_does_with_the_threads_there_are() {
     if limited("a_pool_does_with_the_threads_there_are", 1 << 20) {
-        let x = MultiThreadExecutor::from(NonZeroUsize::new(ASKED).unwrap());
+        let x = FixedThreadPoolExecutor::from(NonZeroUsize::new(ASKED).unwrap());
         assert!((2..ASKED).contains(&x.threads()), "{} threads", x.threads());
         works(&x);
     }
@@ -64,7 +64,7 @@ fn without_any_thread_the_caller_does_it_all() {
             v.try_reserve_exact(STACK).ok().map(|()| v)
         })
         .collect();
-        let x = MultiThreadExecutor::from(NonZeroUsize::new(ASKED).unwrap());
+        let x = FixedThreadPoolExecutor::from(NonZeroUsize::new(ASKED).unwrap());
         drop(full);
         assert_eq!(x.threads(), 1);
         works(&x);

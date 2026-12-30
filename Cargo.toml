@@ -1,6 +1,6 @@
 [package]
 name = "functable"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 description = "Run batches of tasks with dependencies on a lock-free thread pool, and choose functions at run time without dyn (no_std)"
 license = "MIT"
@@ -25,8 +25,31 @@ default = ["alloc"]
 alloc = []
 # The executors, with a pool of OS threads.
 std = ["alloc"]
-# Nightly-only tests: guaranteed tail calls (`become`) in tests/dispatch.rs.
+# Nightly-only benchmark: guaranteed tail calls (`become`) in benches/dispatch.rs.
 nightly = []
+
+# `cargo bench` times; `cargo test` checks that all ways give the same.
+[[bench]]
+name = "big"
+harness = false
+test = true
+
+[[bench]]
+name = "dispatch"
+harness = false
+test = true
+
+[[bench]]
+name = "objects"
+harness = false
+test = true
+required-features = ["alloc"]
+
+[[bench]]
+name = "parallel"
+harness = false
+test = true
+required-features = ["std"]
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

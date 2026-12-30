@@ -1,11 +1,10 @@
-//! [`Executor`], the interface, and the two executors.
+//! [`Executor`], the interface, and the executors.
 
 extern crate std;
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::num::NonZeroUsize;
-use std::thread::JoinHandle;
+use core::ops::RangeInclusive;
 
 use crate::board::Board;
 use crate::{Executable, Scope};
@@ -46,22 +45,18 @@ impl Executor for SingleThreadExecutor {
     }
 
     fn scope<'t, R>(&self, f: impl for<'s> FnOnce(&'s Scope<'s, 't>) -> R) -> R {
-        Scope::run(&Board::new(0), f)
+        Scope::run(&Board::alone(), f)
     }
 }
 
-/// A thread pool. `n` workers: `n - 1` pool threads, started once, and whichever thread calls.
-/// Lock-free: threads find tasks in one table of bitmaps, and sleep while there are none.
-pub struct MultiThreadExecutor {
+/// A thread pool of fixed size. `n` workers: `n - 1` pool threads, started once, and whichever
+/// thread calls. Lock-free: threads find tasks in one table of bitmaps, and sleep while there are
+/// none.
+pub struct FixedThreadPoolExecutor {
     board: Arc<Board>,
-    pool: Vec<JoinHandle<()>>,
 }
 
-/// Stack of a pool thread: 4 MiB, and no more. A task that recurses deeply keeps its own work
-/// stack on the heap, or adds tasks instead.
-const POOL_STACK: usize = 4 << 20;
-
-impl Default for MultiThreadExecutor {
+impl Default for FixedThreadPoolExecutor {
     /// The configured worker count: `FUNCTABLE_THREADS` at build time, else one per CPU.
     fn default() -> Self {
         match option_env!("FUNCTABLE_THREADS").and_then(|n| n.parse().ok()).and_then(NonZeroUsize::new) {
@@ -71,26 +66,20 @@ impl Default for MultiThreadExecutor {
     }
 }
 
-impl From<NonZeroUsize> for MultiThreadExecutor {
+impl From<NonZeroUsize> for FixedThreadPoolExecutor {
     /// Starts `n - 1` pool threads, or as many as the system allows: with none, the caller runs
     /// everything alone.
     fn from(n: NonZeroUsize) -> Self {
-        let board = Arc::new(Board::new(n.get() - 1));
-        let pool = (0..n.get() - 1)
-            .map_while(|me| {
-                let board = Arc::clone(&board);
-                std::thread::Builder::new().stack_size(POOL_STACK).spawn(move || board.serve(me)).ok()
-            })
-            .collect();
-        Self { board, pool }
+        let pool = n.get() - 1;
+        Self { board: Board::start_pool(pool, pool, None) }
     }
 }
 
-impl Executor for MultiThreadExecutor {
+impl Executor for FixedThreadPoolExecutor {
     /// The pool and the calling thread.
     #[inline]
     fn threads(&self) -> usize {
-        self.pool.len() + 1
+        self.board.alive() + 1
     }
 
     fn scope<'t, R>(&self, f: impl for<'s> FnOnce(&'s Scope<'s, 't>) -> R) -> R {
@@ -98,13 +87,74 @@ impl Executor for MultiThreadExecutor {
     }
 }
 
-impl Drop for MultiThreadExecutor {
+impl Drop for FixedThreadPoolExecutor {
     fn drop(&mut self) {
         self.board.quit();
-        for t in self.pool.drain(..) {
-            t.thread().unpark();
-            // A pool thread never panics: a task's panic is caught and resumed in its caller.
-            let _ = t.join();
-        }
+    }
+}
+
+/// The former name of [`FixedThreadPoolExecutor`].
+pub type MultiThreadExecutor = FixedThreadPoolExecutor;
+
+/// A thread pool that grows while it is busy, and shrinks when it is not. Otherwise like
+/// [`FixedThreadPoolExecutor`], lock-free too.
+///
+/// ```
+/// use functable::{Executor, FlexibleThreadPoolExecutor};
+///
+/// // 2 workers at first, up to 16: one more whenever over 8 tasks wait and no worker is free.
+/// let exec = FlexibleThreadPoolExecutor::new(2..=16, 8);
+/// let mut squares = [0; 100];
+/// exec.scope(|e| {
+///     for (i, out) in squares.iter_mut().enumerate() {
+///         e.execute(move || *out = i * i, None);
+///     }
+/// });
+/// assert_eq!(squares[99], 9801);
+/// ```
+pub struct FlexibleThreadPoolExecutor {
+    board: Arc<Board>,
+}
+
+impl FlexibleThreadPoolExecutor {
+    /// `workers`: the lower and the upper limit, both counting the calling thread, as in
+    /// [`FixedThreadPoolExecutor`]. The lower number is started here and stays.
+    ///
+    /// `busy`: when more tasks than this are ready to run, and no worker is free to take them, one
+    /// more thread is started; and so on, one at a time, up to the upper limit. With 0, any task
+    /// that has to wait for a worker is enough. Tasks that wait for other tasks do not count.
+    ///
+    /// Threads above the lower limit end after a second without work. If the system gives no more
+    /// threads, the pool does with those it has.
+    ///
+    /// # Panics
+    /// If the lower limit is 0, or above the upper one.
+    pub fn new(workers: RangeInclusive<usize>, busy: usize) -> Self {
+        let (low, high) = workers.into_inner();
+        assert!(0 < low && low <= high, "a pool of {low} to {high} workers");
+        Self { board: Board::start_pool(low - 1, high - 1, Some(busy)) }
+    }
+
+    /// How many workers there are now, the calling thread included.
+    pub fn current_threads(&self) -> usize {
+        self.board.alive() + 1
+    }
+}
+
+impl Executor for FlexibleThreadPoolExecutor {
+    /// The upper limit. See [`current_threads`](Self::current_threads) for how many there are.
+    #[inline]
+    fn threads(&self) -> usize {
+        self.board.seats() + 1
+    }
+
+    fn scope<'t, R>(&self, f: impl for<'s> FnOnce(&'s Scope<'s, 't>) -> R) -> R {
+        Scope::run(&self.board, f)
+    }
+}
+
+impl Drop for FlexibleThreadPoolExecutor {
+    fn drop(&mut self) {
+        self.board.quit();
     }
 }

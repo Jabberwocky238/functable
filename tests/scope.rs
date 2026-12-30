@@ -8,10 +8,10 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Barrier};
 
-use functable::{ExecBatch, Executable, Executor, MultiThreadExecutor, Scope, SingleThreadExecutor};
+use functable::{ExecBatch, Executable, Executor, FixedThreadPoolExecutor, Scope, SingleThreadExecutor};
 
-fn pool(threads: usize) -> MultiThreadExecutor {
-    MultiThreadExecutor::from(NonZeroUsize::new(threads).unwrap())
+fn pool(threads: usize) -> FixedThreadPoolExecutor {
+    FixedThreadPoolExecutor::from(NonZeroUsize::new(threads).unwrap())
 }
 
 const fn few(miri: usize, else_: usize) -> usize {
@@ -47,6 +47,12 @@ macro_rules! on_all {
             $check(&pool(threads));
         }
     }};
+}
+
+#[test]
+fn the_former_name_still_works() {
+    let x: FixedThreadPoolExecutor = functable::MultiThreadExecutor::from(NonZeroUsize::new(2).unwrap());
+    assert_eq!(x.threads(), 2);
 }
 
 #[test]
@@ -277,7 +283,7 @@ fn sleeping_threads_wake() {
 /// Callers at once, and scopes in tasks: a thread that waits runs tasks of its own scope only.
 #[test]
 fn many_callers_and_nested_scopes() {
-    fn nest(x: &MultiThreadExecutor, depth: usize, leaves: &AtomicUsize) {
+    fn nest(x: &FixedThreadPoolExecutor, depth: usize, leaves: &AtomicUsize) {
         if depth == 0 {
             leaves.fetch_add(1, Ordering::Relaxed);
         } else {

@@ -35,8 +35,8 @@ match op {
 
 | 分支数 | LLVM 生成什么（AArch64，本工具链） | 代价 |
 |---|---|---|
-| 少（`tests/dispatch.rs` 里 8 个） | 比较树（对操作码二分查找） | 几次比较；操作码有规律时能预测 |
-| 多（`tests/big.rs` 里 100 个） | 跳转表：`adr; ldrsw; br` | 一次间接跳转，没有 call；处理函数照样内联 |
+| 少（`benches/dispatch.rs` 里 8 个） | 比较树（对操作码二分查找） | 几次比较；操作码有规律时能预测 |
+| 多（`benches/big.rs` 里 100 个） | 跳转表：`adr; ldrsw; br` | 一次间接跳转，没有 call；处理函数照样内联 |
 
 Rust 无法强制生成跳转表。用 `-C llvm-args=-min-jump-table-entries=4` 强制后，8 个分支时也没有可测的变化：两种形状每次分派都是一个难以预测的分支。真正起作用的是处理函数被**内联**。
 
@@ -49,14 +49,14 @@ Rust 无法强制生成跳转表。用 `-C llvm-args=-min-jump-table-entries=4` 
 
 | 操作码流 | `switch!` / `match` | `JumpTable`（间接调用） | 原因 |
 |---|---|---|---|
-| 可预测（`tests/big.rs` 的循环流） | **0.58 ns / 条** | 1.27 ns / 条 | 两边分支都能预测；`switch!` 内联了处理函数，函数指针表要付 call、return 和寄存器溢出 |
+| 可预测（`benches/big.rs` 的循环流） | **0.58 ns / 条** | 1.27 ns / 条 | 两边分支都能预测；`switch!` 内联了处理函数，函数指针表要付 call、return 和寄存器溢出 |
 | 100 个目标随机跳 | 6.2 ns / 条 | **5.8 ns / 条** | 两边几乎每次都预测失败；失败的代价（约 5 ns）占大头，内联省下的很少 |
 
 所以：热循环里的封闭集合用 `switch!`；集合在运行时才建、或要做尾调用时用 `JumpTable`。随机的间接分支没有办法变便宜，只能减少分派次数（第 4、5 点）。
 
 ### 4. 减少分派次数：超级指令与尾调用
 
-- **超级指令**（`tests/dispatch.rs` 里的窥孔合并）：`Push k; Dup; Mul; Add` → `PushSqAdd k`，`Push 3; Drop` → `PushDrop`。分派次数减少 3.6 – 4 倍，时间也减少 3.7 – 4 倍：收益就是去掉的那部分分派。
+- **超级指令**（`benches/dispatch.rs` 里的窥孔合并）：`Push k; Dup; Mul; Add` → `PushSqAdd k`，`Push 3; Drop` → `PushDrop`。分派次数减少 3.6 – 4 倍，时间也减少 3.7 – 4 倍：收益就是去掉的那部分分派。
 - **尾调用**（`become`，nightly）：每个处理函数末尾各自经 `JumpTable` 间接跳到下一个。没有中心循环，每个跳转点在分支预测器里有自己的历史（"线索化代码"效应），像"`PushSqAdd` 后面跟 `PushDrop`"这样的转移能被学会。在解释器基准里最快（2.20 ms，`switch!` 是 2.39）。
 
 ### 5. 不逐项分派：按类型存放
@@ -100,7 +100,7 @@ Rust 无法强制生成跳转表。用 `-C llvm-args=-min-jump-table-entries=4` 
 |---|---|
 | 机器 | Apple M5 Max，18 核（6 性能核 + 12 能效核），128 GiB，macOS 26.6 |
 | 工具链 | `rustc 1.102.0-nightly (064405c5f 2026-12-02)`，`aarch64-apple-darwin` |
-| 构建 | `cargo test --release`（默认 release 配置：`opt-level = 3`，无 LTO，16 个代码生成单元） |
+| 构建 | `cargo bench`（默认 release 配置：`opt-level = 3`，无 LTO，16 个代码生成单元） |
 | 代码 | functable 0.3.0 |
 | 负载 | 测试期间负载均值约 15 – 17（机器上有其他任务）：±5 % 以内视为噪声 |
 
@@ -111,12 +111,12 @@ Rust 无法强制生成跳转表。用 `-C llvm-args=-min-jump-table-entries=4` 
 - 各方式结果必须一致，由测试断言；小规模的 `*_agree` 测试在每次 `cargo test` 时检查同一点。
 - "速度"= 基线中位数 / 该方式中位数：大于 1× 表示比基线快。
 
-### 1. 解释器（`tests/dispatch.rs`）
+### 1. 解释器（`benches/dispatch.rs`）
 
 6 条指令的栈机（`Push`、`Add`、`Mul`、`Dup`、`Drop`、`Halt`）。程序是 `Push 1`，然后 2 000 000 次 `Push k; Dup; Mul; Add; Push 3; Drop`（k = i mod 7），最后 `Halt`：**12 000 002 条指令**。处理函数极小，时间几乎全花在分派上。"ns / 个"按原始的 12 000 002 条指令折算，合并后的程序也一样。
 
 ```sh
-cargo test --release --features nightly --test dispatch -- --ignored --nocapture
+cargo bench --features nightly --bench dispatch
 ```
 
 | 方式 | 测的是什么 | 第 1 轮 | 第 2 轮 | 第 3 轮 | 中位数 | ns / 个 | 速度 |
@@ -132,12 +132,12 @@ cargo test --release --features nightly --test dispatch -- --ignored --nocapture
 - **尾调用**（nightly）让每个处理函数各自间接跳到下一个：最快。
 - 8 个操作码时 LLVM 把 `match` 编成比较树而不是跳转表；强制建表（`-C llvm-args=-min-jump-table-entries=4`）没有可测的变化。
 
-### 2. 100 个函数的表（`tests/big.rs`）
+### 2. 100 个函数的表（`benches/big.rs`）
 
 100 个处理函数 `H<0>` … `H<99>`（代码各不相同），10 000 000 条指令，每条带一个从内存读入的操作数；操作码随机（不可预测）或按 `0, 1, …, 99, 0, …` 循环（可预测）。
 
 ```sh
-cargo test --release --test big -- --ignored --nocapture
+cargo bench --bench big
 ```
 
 | 指令流 | 方式 | 第 1 轮 | 第 2 轮 | 第 3 轮 | 中位数 | ns / 条 | 速度 |
@@ -154,12 +154,12 @@ cargo test --release --test big -- --ignored --nocapture
 - **可预测**：`switch!` / `match` 能内联处理函数，比经 `fn` 指针调用快 2.2×。封闭集合用 `switch!`；表在运行时才建好、或要做尾调用时用 `JumpTable`。
 - 途中踩到的坑：操作数若用循环下标，LLVM 会把 `x * (2K + 1)` 强度削减成 100 个归纳变量，全部溢出到栈上，`match` / `switch!` 比 `JumpTable` 慢 3 – 9 倍。真实解释器的操作数从内存读入，基准也照此写。
 
-### 3. 异构对象（`tests/objects.rs`）
+### 3. 异构对象（`benches/objects.rs`）
 
 4 种形状，每种 1 000 000 个（**4 000 000 个对象**），求面积之和。`Shape` 是带 `#[batch] fn area` 的 `#[vtable]` trait。
 
 ```sh
-cargo test --release --test objects -- --ignored --nocapture
+cargo bench --bench objects
 ```
 
 | 方式 | 测的是什么 | 第 1 轮 | 第 2 轮 | 第 3 轮 | 中位数 | ns / 个 | 速度 |
@@ -182,7 +182,7 @@ cargo test --release --test objects -- --ignored --nocapture
 
 `extend` 每次调用只查一次组，之后就是 `Vec` 的 extend。逐个 `push`（每次查一次 `TypeId`，2.4 ms）已删除。
 
-### 4. 任务（`tests/parallel.rs`）
+### 4. 任务（`benches/parallel.rs`）
 
 functable 0.4.0；每次取 5 遍中最快的，再取各轮的中位数。Xeon 是 Platinum 8269CY（2.5 GHz，Linux），机器与别人共用，
 线程固定在两个插槽中的一个：跨插槽时耗时会随机翻倍。它的数字误差约 10 %。
@@ -273,7 +273,7 @@ LLVM 在各平台生成的代码（同样的基准用 `--emit=asm` 导出）：
 - **内存分配取决于平台**：用 musl 的分配器（`x86_64-unknown-linux-musl`）时 `extend` 要 2.4 ms，glibc 是 0.65 ms。
 - **riscv64gc 基线没有向量单元**：除非目标启用 `v`，批量循环是标量的。
 
-复现方法：`cargo test --release --features nightly --target <三元组> --no-run`，把测试二进制拷到目标机器，逐个用 `--ignored --nocapture --test-threads 1` 运行（CPU 有大小核时绑在一个核上）。
+复现方法：`cargo bench --features nightly --target <三元组> --no-run`，把测试二进制拷到目标机器，逐个用 `--bench` 运行（CPU 有大小核时绑在一个核上）。
 
 ### 怎么选
 

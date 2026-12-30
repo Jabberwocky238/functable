@@ -7,8 +7,8 @@
 //! | `super+*` | the program first fused into superinstructions, then run by `match` / `switch` |
 //! | `super+tail` | fused, and every handler jumps straight to the next one with `become` through a [`JumpTable`](functable::JumpTable) (feature `nightly`) |
 //!
-//! The ways must agree; `dispatch_timing` (ignored by default) prints how long each takes:
-//! `cargo test --release --features nightly --test dispatch -- --ignored --nocapture`.
+//! The ways must agree; how long each takes:
+//! `cargo bench --features nightly --bench dispatch`.
 
 #![cfg_attr(feature = "nightly", feature(explicit_tail_calls))]
 #![cfg_attr(feature = "nightly", allow(incomplete_features))]
@@ -201,21 +201,27 @@ fn all_ways(n: usize, each: &dyn Fn(&str, &dyn Fn() -> i64) -> i64) -> Vec<i64> 
     out
 }
 
-#[test]
 fn dispatch_ways_agree() {
     let r = all_ways(1_000, &|_, run| run());
     assert!(r.iter().all(|&x| x == r[0]), "{r:?}");
 }
 
-#[test]
 fn fusion_shrinks_program() {
     let code = program(10);
     assert_eq!((code.len(), fuse(&code).len()), (62, 22));
 }
 
-#[test]
-#[ignore = "timing; run with --release --features nightly -- --ignored --nocapture"]
 fn dispatch_timing() {
     let r = all_ways(2_000_000, &time);
     assert!(r.iter().all(|&x| x == r[0]), "{r:?}");
+}
+
+/// `cargo bench` times; `cargo test` only checks.
+fn main() {
+    if std::env::args().any(|a| a == "--bench") {
+        dispatch_timing();
+    } else {
+        dispatch_ways_agree();
+        fusion_shrinks_program();
+    }
 }

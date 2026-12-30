@@ -46,8 +46,8 @@ code of a hand-written `match` on the opcode. What LLVM then does with the `matc
 
 | arms | what LLVM emits (AArch64, this toolchain) | cost |
 |---|---|---|
-| few (8 in `tests/dispatch.rs`) | a compare tree (binary search on the opcode) | a few compares; predicted if the opcode pattern is |
-| many (100 in `tests/big.rs`) | a jump table: `adr; ldrsw; br` | one indirect branch, no call; handlers still inlined |
+| few (8 in `benches/dispatch.rs`) | a compare tree (binary search on the opcode) | a few compares; predicted if the opcode pattern is |
+| many (100 in `benches/big.rs`) | a jump table: `adr; ldrsw; br` | one indirect branch, no call; handlers still inlined |
 
 A jump table cannot be forced from Rust, and forcing it with
 `-C llvm-args=-min-jump-table-entries=4` changed nothing measurable at 8 arms: both shapes are
@@ -66,7 +66,7 @@ Two details the macro takes care of, both measured:
 
 | opcode stream | `switch!` / `match` | `JumpTable` (indirect call) | why |
 |---|---|---|---|
-| predictable (cyclic, `tests/big.rs`) | **0.58 ns / op** | 1.27 ns / op | both branches predict; `switch!` inlines the handler, the table pays call + return + spills |
+| predictable (cyclic, `benches/big.rs`) | **0.58 ns / op** | 1.27 ns / op | both branches predict; `switch!` inlines the handler, the table pays call + return + spills |
 | random over 100 targets | 6.2 ns / op | **5.8 ns / op** | both mispredict almost every time; the misprediction (≈ 5 ns) dominates and inlining saves little |
 
 So: a closed set in a hot loop → `switch!`; the set built at run time, or tail calls → `JumpTable`.
@@ -75,7 +75,7 @@ and 5).
 
 ### 4. Fewer dispatches: superinstructions and tail calls
 
-- **Superinstructions** (a peephole pass in `tests/dispatch.rs`): `Push k; Dup; Mul; Add` →
+- **Superinstructions** (a peephole pass in `benches/dispatch.rs`): `Push k; Dup; Mul; Add` →
   `PushSqAdd k`, `Push 3; Drop` → `PushDrop`. 3.6 – 4× fewer dispatches gives 3.7 – 4× less
   time: the gain is the fraction of dispatches removed.
 - **Tail calls** (`become`, nightly): every handler ends with its own indirect jump to the next
@@ -149,7 +149,7 @@ list dispatch) were measured, then removed from the crate.
 |---|---|
 | machine | Apple M5 Max, 18 cores (6 performance + 12 efficiency), 128 GiB, macOS 26.6 |
 | toolchain | `rustc 1.102.0-nightly (064405c5f 2026-12-02)`, `aarch64-apple-darwin` |
-| build | `cargo test --release` (default release profile: `opt-level = 3`, no LTO, 16 codegen units) |
+| build | `cargo bench` (default release profile: `opt-level = 3`, no LTO, 16 codegen units) |
 | code | functable 0.3.0 |
 | load | load average ≈ 15 – 17 during the runs (other jobs on the machine): treat ±5 % as noise |
 
@@ -163,7 +163,7 @@ list dispatch) were measured, then removed from the crate.
   the same on every `cargo test`.
 - "speed" is median(baseline) / median(way): above 1× is faster than the baseline.
 
-### 1. Interpreter (`tests/dispatch.rs`)
+### 1. Interpreter (`benches/dispatch.rs`)
 
 A stack machine with 6 instructions (`Push`, `Add`, `Mul`, `Dup`, `Drop`, `Halt`). The program is
 `Push 1`, then 2 000 000 times `Push k; Dup; Mul; Add; Push 3; Drop` (k = i mod 7), then `Halt`:
@@ -171,7 +171,7 @@ A stack machine with 6 instructions (`Push`, `Add`, `Mul`, `Dup`, `Drop`, `Halt`
 by the 12 000 002 original instructions, also for the fused programs.
 
 ```sh
-cargo test --release --features nightly --test dispatch -- --ignored --nocapture
+cargo bench --features nightly --bench dispatch
 ```
 
 | way | what it measures | run 1 | run 2 | run 3 | median | ns / item | speed |
@@ -193,13 +193,13 @@ cargo test --release --features nightly --test dispatch -- --ignored --nocapture
 - With 8 opcodes LLVM compiles the `match` to a compare tree, not a jump table; forcing one
   (`-C llvm-args=-min-jump-table-entries=4`) changed nothing measurable.
 
-### 2. A table of 100 functions (`tests/big.rs`)
+### 2. A table of 100 functions (`benches/big.rs`)
 
 100 handlers `H<0>` … `H<99>` (different code each), 10 000 000 instructions, each with an operand
 read from memory; opcodes random (unpredictable) or cyclic `0, 1, …, 99, 0, …` (predictable).
 
 ```sh
-cargo test --release --test big -- --ignored --nocapture
+cargo bench --bench big
 ```
 
 | stream | way | run 1 | run 2 | run 3 | median | ns / op | speed |
@@ -221,13 +221,13 @@ cargo test --release --test big -- --ignored --nocapture
   `x * (2K + 1)` into 100 induction variables spilled to the stack, and `match` / `switch!` ran
   3 – 9× slower than `JumpTable`. Real interpreters read operands from memory; the bench does.
 
-### 3. Heterogeneous objects (`tests/objects.rs`)
+### 3. Heterogeneous objects (`benches/objects.rs`)
 
 Four shape types, 1 000 000 of each (**4 000 000 objects**); the bench sums their areas. `Shape`
 is a `#[vtable]` trait with `#[batch] fn area`.
 
 ```sh
-cargo test --release --test objects -- --ignored --nocapture
+cargo bench --bench objects
 ```
 
 | way | what it measures | run 1 | run 2 | run 3 | median | ns / item | speed |
@@ -255,7 +255,7 @@ Filling, 1 000 000 values of the four types (`push_timing`):
 `extend` looks the group up once per call, then it is a `Vec` extend. Per-value `push` (a
 `TypeId` lookup each, 2.4 ms) was removed.
 
-### 4. Tasks (`tests/parallel.rs`)
+### 4. Tasks (`benches/parallel.rs`)
 
 functable 0.4.0; best of 5, median of the runs. The Xeon is a Platinum 8269CY (2.5 GHz, Linux), a
 shared machine, with the threads kept on one of its two sockets: across sockets the times double
@@ -359,8 +359,8 @@ Where the platforms differ:
 - **riscv64gc has no vector unit in its baseline**: the batch loop is scalar unless the target
   enables `v`.
 
-To reproduce: `cargo test --release --features nightly --target <triple> --no-run`, copy the test
-binaries to the machine, run each with `--ignored --nocapture --test-threads 1` (pinned to one
+To reproduce: `cargo bench --features nightly --target <triple> --no-run`, copy the test
+binaries to the machine, run each with `--bench` (pinned to one
 core where the CPU mixes core types).
 
 ### Choosing

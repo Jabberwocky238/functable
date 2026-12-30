@@ -68,7 +68,7 @@ fn generate(s: &Switch) -> Result<TokenStream> {
     Ok(match default {
         Some(d) => {
             // A listed type that is also the default goes to `_` alone: two identical arms make
-            // the optimiser lay the compares out worse (3.6 vs 2.4 ms in tests/dispatch.rs).
+            // the optimiser lay the compares out worse (3.6 vs 2.4 ms in benches/dispatch.rs).
             let d_str = d.to_token_stream().to_string();
             let (positions, each): (Vec<_>, Vec<_>) = positions
                 .iter()
